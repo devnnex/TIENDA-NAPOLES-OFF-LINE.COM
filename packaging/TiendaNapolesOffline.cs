@@ -167,7 +167,8 @@ public static class TiendaNapolesOffline
             request.Proxy = null;
             request.Timeout = 1000;
             using (var response = (HttpWebResponse)request.GetResponse())
-                return response.StatusCode == HttpStatusCode.OK;
+            using (var reader = new StreamReader(response.GetResponseStream()))
+                return response.StatusCode == HttpStatusCode.OK && reader.ReadToEnd().Trim() == "OK_LOGIN_VERIFIED_V2";
         }
         catch (WebException) { return false; }
     }

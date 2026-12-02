@@ -1,5 +1,23 @@
 # Instalador de Tienda Napoles Offline
 
+## Version 1.0.48 - 2 de diciembre de 2026
+
+Respeta la visibilidad de cuentas tecnicas definida por el servidor, tambien
+al usar listas guardadas. Conserva el inicio de sesion y los permisos existentes.
+La migracion 20261202120000_developer_account_visibility.sql se aplica una sola
+vez en el backend compartido. La creacion de una cuenta y su PIN se realiza por
+SQL privado, fuera del repositorio. Esta entrega no activa cuentas por si sola.
+
+El login rechaza credenciales nulas y el servidor local verifica el perfil
+online antes de guardarlo para uso sin internet. El iniciador reemplaza el
+servidor antiguo al abrir la version instalada. Tambien reduce consultas
+periodicas redundantes cuando Realtime esta conectado; los eventos y acciones
+explicitas siguen siendo inmediatos y la caida del canal conserva el respaldo
+rapido. Ver supabase/CONSUMO-LOGS.md para mediciones y ajustes manuales de logs.
+
+Usa cache de interfaz v90. El cambio de AppVersion genera la release 1.0.48;
+la landing detecta el instalador por releases/latest como en versiones previas.
+
 ## Version 1.0.47 - 2 de diciembre de 2026
 
 Evita superponer los pulsos automaticos de sincronizacion durante redes lentas,

@@ -31,9 +31,9 @@ test('el almacén local protege credenciales, rechaza PIN erróneo y olvida al u
       probe.close(() => resolve(number));
     });
   });
-  const server = spawn('powershell.exe', [
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'offline-server.ps1'), '-Port', String(port)
-  ], { cwd: root, windowsHide: true, stdio: 'ignore' });
+  const server = require('./helpers/online-login-server.cjs')(root, port, [{
+    username, pin, token, user: { id: 'test-id', username, role: 'boss', is_active: true }
+  }]);
   const endpoint = `http://127.0.0.1:${port}/__tienda_napoles_login`;
   const send = async (payload, origin = `http://127.0.0.1:${port}`) => {
     const response = await fetch(endpoint, {

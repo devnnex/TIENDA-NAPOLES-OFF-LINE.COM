@@ -1,0 +1,37 @@
+name: Regresiones de acceso tecnico
+
+on:
+  push:
+    branches: [main]
+    paths: ['app.js', 'offline-server.ps1', 'packaging/TiendaNapolesOffline.cs', 'supabase/**', 'tests/**', '.github/workflows/developer-access-regression.yml']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  access:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Preparar Postgres de prueba
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pos-access" --no-save --no-audit --no-fund @electric-sql/pglite@0.6.1
+          echo "NODE_PATH=$RUNNER_TEMP/pos-access/node_modules" >> "$GITHUB_ENV"
+      - name: Verificar privacidad y autorizacion sin tocar produccion
+        run: node --test --test-concurrency=1 --test-timeout=120000 tests/developer-account-access.test.cjs tests/developer-user-visibility.test.cjs tests/log-settings-policy.test.cjs tests/log-ingestion-budget.test.cjs tests/supabase-read-budget.test.cjs
+  installed-login:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Verificar servidor instalado, credenciales cifradas y enrollment
+        run: node --test --test-concurrency=1 --test-timeout=120000 tests/installed-login-health.test.cjs tests/installed-reset-health.test.cjs tests/offline-login.test.cjs tests/offline-login-enrollment.test.cjs

@@ -32,11 +32,11 @@ function adminHarness({healthy=true,hidden=false}={}){
 }
 test('Realtime sano reduce snapshots y catálogo; solicitudes conservan su lector independiente cada segundo',async()=>{
  const h=adminHarness();h.api.startAdminPolling();await h.advance(60000);
- assert.equal(h.calls.requests,61);assert.equal(h.calls.snapshot,10);assert.equal(h.calls.core,4);assert.equal(h.calls.users,4);
+ assert.equal(h.calls.requests,61);assert.equal(h.calls.snapshot,4);assert.equal(h.calls.core,1);assert.equal(h.calls.users,1);
  const previous=h.calls.snapshot;await h.api.refreshAdminNow();assert.equal(h.calls.snapshot,previous+1,'un aviso o acción explícita no queda retenido');
  h.state.adminDataConnected=false;await h.advance(6000);assert.equal(h.calls.snapshot,previous+5,'la caída del canal de datos restaura el respaldo de 1,5 segundos');
  const background=adminHarness({hidden:true});background.api.startAdminPolling();await background.advance(60000);
- assert.equal(background.calls.requests,61);assert.equal(background.calls.snapshot,4);assert.equal(background.calls.core,1);
+ assert.equal(background.calls.requests,61);assert.equal(background.calls.snapshot,2);assert.equal(background.calls.core,0);
 });
 test('un sondeo lento no genera un bucle al terminar; un aviso recibido durante la lectura sí verifica otra vez',async()=>{
  const h=adminHarness({healthy:false});let release;h.setGate(new Promise(resolve=>{release=resolve;}));h.api.startAdminPolling();
@@ -51,8 +51,8 @@ test('dos temporizadores de chat comparten la ventana; los eventos, errores y ca
  vm.runInContext(block('  const chatReads =','  const persistChatMessage =')+';globalThis.read=loadChatMessages;',context);
  const periodic=()=>context.read(undefined,undefined,{periodic:true});
  for(now=0;now<60000;now+=300){if(now%1200===0||now%1500===0)await periodic();}
- assert.equal(count,50);await context.read();assert.equal(count,51);
- state.currentTable={id:'table-b',qr_code:'qr-b'};state.currentSession={id:'session-b'};await periodic();assert.equal(count,52);
+ assert.equal(count,10);await context.read();assert.equal(count,11);
+ state.currentTable={id:'table-b',qr_code:'qr-b'};state.currentSession={id:'session-b'};await periodic();assert.equal(count,12);
  context.document.hidden=true;const before=count;for(now=60000;now<70000;now+=1200)await periodic();assert.ok(count-before<=2);
 });
 test('el temporizador de reportes es único y no aplaza escrituras al reducir lecturas',async()=>{

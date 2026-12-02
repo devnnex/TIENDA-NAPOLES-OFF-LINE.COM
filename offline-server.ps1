@@ -42,6 +42,29 @@ function Send-Json($response, [int]$statusCode, $value) {
   $response.OutputStream.Write($bytes, 0, $bytes.Length)
 }
 
+function Confirm-OnlineLogin([string]$username, [string]$pin) {
+  $username = $username.Trim().ToLowerInvariant()
+  if ($username -notmatch '^[a-z0-9._-]{3,40}$' -or $pin -notmatch '^[0-9]{4,12}$') {
+    throw "invalid_online_credential"
+  }
+  # Configuration belongs to this installation, never to the enrollment request.
+  $application = [System.IO.File]::ReadAllText((Join-Path $root "app.js"))
+  $urlMatch = [regex]::Match($application, 'url:\s*"(https://[a-z0-9]+\.supabase\.co)"')
+  $keyMatch = [regex]::Match($application, 'anonKey:\s*"([A-Za-z0-9._-]+)"')
+  if (-not $urlMatch.Success -or -not $keyMatch.Success -or
+      $urlMatch.Groups[1].Value -ne "https://izvcbkwgtciuoampunba.supabase.co") {
+    throw "invalid_online_configuration"
+  }
+  $headers = @{ apikey = $keyMatch.Groups[1].Value; Authorization = "Bearer " + $keyMatch.Groups[1].Value }
+  $body = @{ username = $username; pin = $pin } | ConvertTo-Json -Compress
+  $session = Invoke-RestMethod -Uri ($urlMatch.Groups[1].Value + "/rest/v1/rpc/login") -Method Post -Headers $headers -ContentType "application/json" -Body $body -TimeoutSec 3
+  if (-not $session.token -or -not $session.user.id -or $session.user.is_active -eq $false -or
+      ([string]$session.user.username).ToLowerInvariant() -ne $username) {
+    throw "online_login_rejected"
+  }
+  return $session
+}
+
 $drawerBridgeLoaded = $false
 $loginVaultLoaded = $false
 $drawerStatePath = Join-Path $env:LOCALAPPDATA "TiendaNapolesOffline\drawer-controller.json"
@@ -159,7 +182,7 @@ try {
       }
 
       if ($request.Url.AbsolutePath -eq "/__tienda_napoles_login_health") {
-        Send-Text $response 200 "OK"
+        Send-Text $response 200 "OK_LOGIN_VERIFIED_V2"
         continue
       }
 
@@ -184,8 +207,9 @@ try {
           $payload = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop
           switch ([string]$payload.action) {
             "enroll" {
-              $userJson = $payload.user | ConvertTo-Json -Compress -Depth 8
-              [OfflineLoginVault]::Enroll([string]$payload.username, [string]$payload.pin, [string]$payload.token, $userJson)
+              $session = Confirm-OnlineLogin ([string]$payload.username) ([string]$payload.pin)
+              $userJson = $session.user | ConvertTo-Json -Compress -Depth 8
+              [OfflineLoginVault]::Enroll([string]$payload.username, [string]$payload.pin, [string]$session.token, $userJson)
               Send-Json $response 200 @{ ok = $true }
             }
             "verify" {

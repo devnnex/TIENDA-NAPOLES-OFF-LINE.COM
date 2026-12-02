@@ -20,7 +20,7 @@ jobs:
         with:
           node-version: '22'
       - name: Comprobar limites, indices y reutilizacion durante jornadas largas
-        run: node --test tests/navigation-performance.test.cjs tests/long-session-reports.test.cjs tests/long-shift-sync-performance.test.cjs tests/offline-confirmation-cleanup-performance.test.cjs tests/offline-sync-pulse-performance.test.cjs
+        run: node --test tests/navigation-performance.test.cjs tests/long-session-reports.test.cjs tests/long-shift-sync-performance.test.cjs tests/offline-confirmation-cleanup-performance.test.cjs tests/offline-sync-pulse-performance.test.cjs tests/log-ingestion-budget.test.cjs tests/supabase-read-budget.test.cjs
       - name: Preparar navegador de prueba
         run: |
           npm install --prefix "$RUNNER_TEMP/pos-performance" --no-save --no-audit --no-fund playwright-core@1.65.1

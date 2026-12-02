@@ -1,5 +1,22 @@
 # Instalador de Tienda Napoles Offline
 
+## Version 1.0.47 - 2 de diciembre de 2026
+
+Evita superponer los pulsos automaticos de sincronizacion durante redes lentas,
+incluida la renovacion de sesion y la cola de Apps Script. Siempre libera el
+pulso al terminar o fallar; las sincronizaciones manuales y sus reintentos
+conservan su comportamiento. El inventario reutiliza las filas sin cambios,
+normaliza sus filtros antes de comparar y mantiene el calculo del formulario.
+
+Usa cache de interfaz v89 y conserva las bases, colas y reglas del negocio.
+Las regresiones de reutilizacion y solapamiento se comprueban en el workflow
+de rendimiento. No requiere migraciones SQL ni desplegar Apps Script.
+
+El cambio de AppVersion compila este commit mediante build-installer-release.yml
+y publica Tienda-Napoles-Offline-Setup-1.0.47.exe. El publicador verifica el
+archivo antes de marcar la release como latest; la landing consulta ese
+endpoint al cargar y al descargar, sin necesitar cambios en sus enlaces.
+
 ## Version 1.0.46 ? 27 de noviembre de 2026
 
 Optimiza navegacion, catalogo, inventario, compras, movimientos, reportes y

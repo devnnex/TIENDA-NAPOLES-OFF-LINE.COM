@@ -1653,14 +1653,21 @@ const App = (() => {
   const startOfflineSyncPulse = () => {
     window.clearInterval(state.offlineSyncTimer);
     const pulse = async () => {
-      if (state.loginStorageResetting) return;
-      if (state.page === "admin" && state.offlineLoginPending) {
-        if (navigator.onLine) await refreshOfflineLogin();
-        if (state.offlineLoginPending) return;
+      if (state.loginStorageResetting || state.offlineSyncPulseBusy) return;
+      state.offlineSyncPulseBusy = true;
+      try {
+        if (state.page === "admin" && state.offlineLoginPending) {
+          if (navigator.onLine) await refreshOfflineLogin();
+          if (state.offlineLoginPending) return;
+        }
+        await flushOfflineQueue();
+        if (state.page === "admin" && state.currentUser) await flushAppsScriptOutbox();
+        await updateGlobalSyncStatus();
+      } catch (error) {
+        console.warn("[SYNC] fallo del pulso automatico; se reintentara", error);
+      } finally {
+        state.offlineSyncPulseBusy = false;
       }
-      await flushOfflineQueue();
-      if (state.page === "admin" && state.currentUser) await flushAppsScriptOutbox();
-      await updateGlobalSyncStatus();
     };
     state.offlineSyncTimer = window.setInterval(() => void pulse(), OFFLINE_SYNC_PULSE_MS);
     void pulse();
@@ -7875,9 +7882,13 @@ const App = (() => {
     const metrics = $("#inventoryMetrics");
     const list = $("#inventoryList");
     if (!metrics || !list) return;
+    renderInventoryCategoryFilter();
     const signature = JSON.stringify([state.items, state.categories, state.inventoryMeta,
       state.inventorySearch, state.inventoryStatusFilter, state.inventoryCategoryFilter]);
-    if (signature === state.inventoryRenderSignature && list.firstElementChild) return;
+    if (signature === state.inventoryRenderSignature && list.firstElementChild) {
+      renderInventoryLiveCalculation();
+      return;
+    }
     state.inventoryRenderSignature = signature;
     const summary = inventorySummary();
     metrics.innerHTML = `
@@ -7886,7 +7897,6 @@ const App = (() => {
       <article><span>${icon("trending-up", 19)} Venta potencial</span><strong>${money(summary.saleValue)}</strong><small>Antes de gastos</small></article>
       <article class="${summary.low || summary.out ? "inventory-alert-metric" : ""}"><span>${icon("triangle-alert", 19)} Alertas</span><strong>${summary.low + summary.out}</strong><small>${summary.out} agotados · ${summary.low} por reponer</small></article>`;
 
-    renderInventoryCategoryFilter();
     const query = state.inventorySearch;
     const products = matchingProducts(query, { includeUnavailable: true })
       .filter((item) => state.inventoryStatusFilter === "all" || inventoryStatus(item) === state.inventoryStatusFilter)

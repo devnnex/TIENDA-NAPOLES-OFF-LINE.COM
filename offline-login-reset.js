@@ -96,6 +96,10 @@
           channel.port1.onmessage = event => {clearTimeout(timer);channel.port1.close();resolve(event.data);};
           worker.postMessage({type:"PREPARE_BROWSER_RESET"},[channel.port2]);
         });
+        // Another local window still uses this storage. Leave it and its sync
+        // worker untouched; maintenance can run at a later single-window login.
+        if (prepared?.reason === "other_windows_open")
+          return {ok:false, deferred:true, reason:"other_windows_open", backupSaved:false};
         if (!prepared?.ok) throw new Error(prepared?.reason || "worker_reset_unavailable");
         pausedWorker = worker;
         previousNetwork = prepared.online === true;

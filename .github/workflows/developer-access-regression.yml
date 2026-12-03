@@ -3,7 +3,7 @@ name: Regresiones de acceso tecnico
 on:
   push:
     branches: [main]
-    paths: ['app.js', 'offline-server.ps1', 'packaging/TiendaNapolesOffline.cs', 'supabase/**', 'tests/**', '.github/workflows/developer-access-regression.yml']
+    paths: ['app.js', 'offline-login-reset.js', 'service-worker.js', 'offline-server.ps1', 'packaging/TiendaNapolesOffline.cs', 'supabase/**', 'tests/**', '.github/workflows/developer-access-regression.yml']
   pull_request:
   workflow_dispatch:
 
@@ -35,3 +35,13 @@ jobs:
           node-version: '22'
       - name: Verificar servidor instalado, credenciales cifradas y enrollment
         run: node --test --test-concurrency=1 --test-timeout=120000 tests/installed-login-health.test.cjs tests/installed-reset-health.test.cjs tests/offline-login.test.cjs tests/offline-login-enrollment.test.cjs
+      - name: Preparar navegador para limpieza y ventanas simultaneas
+        shell: pwsh
+        run: |
+          npm install --prefix "$env:RUNNER_TEMP/pos-reset" --no-save --no-audit --no-fund playwright-core@1.65.1
+          "NODE_PATH=$env:RUNNER_TEMP/pos-reset/node_modules" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$env:RUNNER_TEMP/pos-reset/node_modules/.bin/playwright-core.cmd" install chromium
+      - name: Seleccionar Chromium
+        run: node -e "require('fs').appendFileSync(process.env.GITHUB_ENV, 'CHROME_PATH=' + require('playwright-core').chromium.executablePath() + '\n')"
+      - name: Verificar limpieza diferida, respaldo, recuperacion y sesion
+        run: node --test --test-concurrency=1 --test-timeout=120000 tests/offline-login-reset-browser.test.cjs

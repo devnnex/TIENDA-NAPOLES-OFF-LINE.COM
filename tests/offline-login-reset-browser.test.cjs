@@ -9,7 +9,7 @@ async function launch(){
  const origin='http://127.0.0.1:'+port;
  const deadline=Date.now()+15000;
  while(true){try{if((await fetch(origin+'/__tienda_napoles_health')).ok)break;}catch{}if(Date.now()>deadline)throw new Error('server_start_failed');await new Promise(resolve=>setTimeout(resolve,100));}
- const browser=await chromium.launch({executablePath:'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',headless:true});
+ const browser=await chromium.launch({executablePath:process.env.CHROME_PATH||'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',headless:true});
  return {origin,dataDirectory,browser,async close(){await browser.close();server.kill();}};
 }
 async function boot(session){
@@ -27,7 +27,7 @@ async function boot(session){
    const request=indexedDB.open('tienda-napoles-offline-sync-v1',1);request.onupgradeneeded=()=>request.result.createObjectStore('entries',{keyPath:'id'});
    request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);
   });
-  await new Promise((resolve,reject)=>{const tx=database.transaction('entries','readwrite');tx.objectStore('entries').put({id:'queued-sale',status:'pending',payload:{quantity:2}});tx.oncomplete=resolve;tx.onerror=reject;});database.close();
+  await new Promise((resolve,reject)=>{const tx=database.transaction('entries','readwrite');tx.objectStore('entries').put({id:'queued-sale',status:'pending',url:'https://example.invalid/rest/v1/sales',method:'POST',headers:{},nextAttemptAt:Date.now()+86400000,payload:{quantity:2}});tx.oncomplete=resolve;tx.onerror=reject;});database.close();
  });
  return {context,page};
 }
@@ -114,6 +114,68 @@ test('El reinicio usado por el login conserva al usuario y entrega de nuevo el c
    return {ok,user:resetApi.state.currentUser.id,token:sessionStorage.getItem('la_licorera_17_admin_token'),controlled:Boolean(navigator.serviceWorker.controller),resetting:resetApi.state.loginStorageResetting};
   });
   assert.deepEqual(result,{ok:true,user:'test-user',token:'new-login-token',controlled:true,resetting:false});
+  await context.close();
+ }finally{await session.close();}
+});
+
+test('Otra ventana aplaza la limpieza sin aviso, sin copiar ni borrar datos y sin pausar la sincronizacion',async()=>{
+ const session=await launch();try{
+  const {context,page}=await boot(session);
+  await page.evaluate(async()=>{
+   await navigator.serviceWorker.register('/service-worker.js');await navigator.serviceWorker.ready;
+   if(!navigator.serviceWorker.controller)await new Promise(resolve=>navigator.serviceWorker.addEventListener('controllerchange',resolve,{once:true}));
+  });
+  const other=await context.newPage();await other.goto(session.origin+'/manifest.webmanifest');
+  const requests=[];
+  page.on('request',request=>{if(request.url().endsWith('/__tienda_napoles_browser_reset'))requests.push(request.method());});
+  const deferred=await page.evaluate(async()=>{
+   let before=0,after=0;
+   const result=await OfflineLoginReset.reset({beforeClear:async()=>{before++;},afterClear:async()=>{after++;}});
+   return {result,before,after,controlled:Boolean(navigator.serviceWorker.controller),cacheNames:await caches.keys()};
+  });
+  assert.equal(deferred.result.deferred,true,'Multiple open windows are an expected deferral.');
+  assert.equal(deferred.result.reason,'other_windows_open');
+  assert.equal(deferred.before,0);assert.equal(deferred.after,0);assert.equal(deferred.controlled,true);
+  assert.ok(deferred.cacheNames.includes('obsolete-app-assets'));
+  assert.deepEqual(requests,[],'A skipped cleanup must not snapshot or call the backup endpoint.');
+  const source=fs.readFileSync(path.join(root,'app.js'),'utf8').replace('  return { init };','  return { init, state, resetOfflineBrowserOnLogin };').replace('document.addEventListener("DOMContentLoaded", App.init);','window.resetApi=App;');
+  await page.addScriptTag({content:source});
+  const result=await page.evaluate(async()=>{
+   Object.assign(resetApi.state,{page:'admin',authToken:'current-login',currentUser:{id:'cashier',role:'boss'}});
+   const ok=await resetApi.resetOfflineBrowserOnLogin();
+   const status=await new Promise(resolve=>{
+    const channel=new MessageChannel();const timer=setTimeout(()=>{channel.port1.close();resolve(null);},3000);
+    channel.port1.onmessage=event=>{clearTimeout(timer);channel.port1.close();resolve(event.data);};
+    navigator.serviceWorker.controller.postMessage({type:'GET_OFFLINE_SYNC_STATUS'},[channel.port2]);
+   });
+   return {ok,toastCount:document.querySelectorAll('.system-modal').length,resetting:resetApi.state.loginStorageResetting,
+    token:sessionStorage.getItem('la_licorera_17_admin_token'),user:resetApi.state.currentUser.id,status};
+  });
+  assert.equal(result.toastCount,0,'No business-facing warning for an expected multiwindow deferral.');
+  assert.equal(result.ok,false,'A deferred cleanup is not reported as completed.');
+  assert.equal(result.resetting,false);assert.equal(result.token,'current-login');assert.equal(result.user,'cashier');
+  assert.equal(result.status?.ok,true,'The existing worker still handles sync requests.');
+  assert.equal(result.status.counts.pending,1,'The pending sale is still queued.');
+  assert.equal(await other.evaluate(()=>localStorage.getItem('inventory')),'{"stock":7}');
+  assert.match(await other.evaluate(()=>localStorage.getItem('tienda_napoles_walk_in_drafts_v1')),/pending-sale/);
+  assert.deepEqual(requests,[]);
+  await context.close();
+ }finally{await session.close();}
+});
+
+test('Un fallo real de respaldo conserva el aviso y los datos pendientes',async()=>{
+ const session=await launch();try{
+  const {context,page}=await boot(session);
+  await page.route('**/__tienda_napoles_browser_reset',route=>route.fulfill({status:503,body:'backup failed'}));
+  const source=fs.readFileSync(path.join(root,'app.js'),'utf8').replace('  return { init };','  return { init, state, resetOfflineBrowserOnLogin };').replace('document.addEventListener("DOMContentLoaded", App.init);','window.resetApi=App;');
+  await page.addScriptTag({content:source});
+  const result=await page.evaluate(async()=>{
+   Object.assign(resetApi.state,{page:'admin',authToken:'current-login',currentUser:{id:'cashier',role:'boss'}});
+   const ok=await resetApi.resetOfflineBrowserOnLogin();
+   return {ok,notice:document.querySelector('.system-modal.error')?.textContent,inventory:localStorage.getItem('inventory'),resetting:resetApi.state.loginStorageResetting};
+  });
+  assert.equal(result.ok,false);assert.match(result.notice,/Los datos se conservaron/);
+  assert.equal(result.inventory,'{"stock":7}');assert.equal(result.resetting,false);
   await context.close();
  }finally{await session.close();}
 });

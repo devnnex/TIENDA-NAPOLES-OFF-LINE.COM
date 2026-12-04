@@ -45,6 +45,7 @@ const setup = ({ method = 'cash', validPayment = true, validStock = true, savedL
     $: (selector) => selector === '#paymentDialog' ? dialog : selector === '#paymentForm' ? form : null,
     $$: () => buttons,
     window: {
+      setTimeout, clearTimeout,
       open: () => { calls.push('popup'); return popup; },
       posCashDrawer: device === 'bridge' ? { open: async (request) => {
         assert.equal(request.source, 'tienda-napoles-pos');

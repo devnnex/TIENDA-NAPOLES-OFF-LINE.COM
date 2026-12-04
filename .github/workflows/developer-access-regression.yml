@@ -3,7 +3,7 @@ name: Regresiones de acceso tecnico
 on:
   push:
     branches: [main]
-    paths: ['app.js', 'offline-login-reset.js', 'service-worker.js', 'offline-server.ps1', 'packaging/TiendaNapolesOffline.cs', 'supabase/**', 'tests/**', '.github/workflows/developer-access-regression.yml']
+    paths: ['app.js', 'offline-login-reset.js', 'service-worker.js', 'offline-server.ps1', 'cash-drawer-printer.cs', 'packaging/TiendaNapolesOffline.cs', 'supabase/**', 'tests/**', '.github/workflows/developer-access-regression.yml']
   pull_request:
   workflow_dispatch:
 
@@ -34,7 +34,7 @@ jobs:
         with:
           node-version: '22'
       - name: Verificar servidor instalado, credenciales cifradas y enrollment
-        run: node --test --test-concurrency=1 --test-timeout=120000 tests/installed-login-health.test.cjs tests/installed-reset-health.test.cjs tests/offline-login.test.cjs tests/offline-login-enrollment.test.cjs
+        run: node --test --test-concurrency=1 --test-timeout=120000 tests/installed-login-health.test.cjs tests/installed-reset-health.test.cjs tests/installed-drawer-health.test.cjs tests/offline-login.test.cjs tests/offline-login-enrollment.test.cjs tests/cash-drawer-native.test.cjs tests/cash-drawer.test.cjs
       - name: Preparar navegador para limpieza y ventanas simultaneas
         shell: pwsh
         run: |

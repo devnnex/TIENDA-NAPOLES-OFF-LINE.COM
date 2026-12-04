@@ -154,7 +154,7 @@ public static class TiendaNapolesOffline
             request.Timeout = 1000;
             using (var response = (HttpWebResponse)request.GetResponse())
             using (var reader = new StreamReader(response.GetResponseStream()))
-                return response.StatusCode == HttpStatusCode.OK && reader.ReadToEnd().Trim() == "OK_DRAWER_V2";
+                return response.StatusCode == HttpStatusCode.OK && reader.ReadToEnd().Trim() == "OK_DRAWER_FAST_V3";
         }
         catch (WebException) { return false; }
     }

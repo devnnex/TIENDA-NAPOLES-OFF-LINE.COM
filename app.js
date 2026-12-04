@@ -2653,13 +2653,13 @@ const App = (() => {
   }[method] || "Pago");
 
   const CASH_DRAWER_SETTINGS_KEY = "tienda-napoles-cash-drawer-printer-v1";
-  const cashDrawerRequest = async (method, body) => {
-    const response = await fetch("/__tienda_napoles_drawer", {
+  const cashDrawerRequest = async (method, body, { statusOnly = false } = {}) => {
+    const response = await fetch("/__tienda_napoles_drawer" + (statusOnly ? "?status=1" : ""), {
       method,
       cache: "no-store",
       signal: AbortSignal.timeout(2500),
       headers: { "X-Tienda-Napoles-Drawer": "1", ...(body ? { "Content-Type": "application/json" } : {}) },
-      ...(body ? { body: JSON.stringify(body) } : {})
+      ...(body ? { body: JSON.stringify(method === "POST" ? {...body, expiresAt:Date.now() + 2500} : body) } : {})
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "No se pudo conectar con el controlador local de caja.");
@@ -2761,6 +2761,20 @@ const App = (() => {
   let drawerReceiverRegisteredAuth = "";
   let drawerReceiverQueued = false;
   let drawerOpenBusy = false;
+  const drawerRpc = async (name, payload) => {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer;
+    try {
+      let query = state.sb.rpc(name, payload);
+      if (controller && typeof query?.abortSignal === "function") query = query.abortSignal(controller.signal);
+      return await Promise.race([query, new Promise(resolve => {
+        timer = window.setTimeout(() => {
+          controller?.abort();
+          resolve({data:null, error:{message:"La conexión con el control de caja tardó demasiado."}});
+        }, 2500);
+      })]);
+    } finally { window.clearTimeout(timer); }
+  };
   const pollDrawerReceiver = async ({ urgent = false } = {}) => {
     if (!canHostCashDrawer() || !state.authToken || !state.currentUser || !navigator.onLine || !state.posFeatures?.remote_drawer) return;
     if (drawerReceiverBusy) { if (urgent) drawerReceiverQueued = true; return; }
@@ -2769,28 +2783,30 @@ const App = (() => {
     const receiverAuth = state.authToken;
     try {
       const local = drawerReceiverData?.deviceId && Date.now() - drawerReceiverCheckedAt < 30000
-        ? drawerReceiverData : await cashDrawerRequest("GET");
+        ? drawerReceiverData : await cashDrawerRequest("GET", null, {statusOnly:true});
       if (!local.settings) { try { local.settings = JSON.parse(localStorage.getItem(CASH_DRAWER_SETTINGS_KEY) || "null"); } catch (_) {} }
-      if (!local.deviceId || !local.secret || !local.settings?.printer || !local.printers?.includes(local.settings.printer)) { drawerReceiverData = null; return; }
+      if (!local.deviceId || !local.secret || !local.settings?.printer) { drawerReceiverData = null; return; }
       if (local !== drawerReceiverData) { drawerReceiverCheckedAt = Date.now(); drawerReceiverRegisteredAt = 0; }
       drawerReceiverData = local;
       localStorage.setItem(CASH_DRAWER_SETTINGS_KEY, JSON.stringify(local.settings));
       if (drawerReceiverRegisteredAuth !== receiverAuth || Date.now() - drawerReceiverRegisteredAt >= 4000) {
-        const registered = await dbQuiet(state.sb.rpc("register_pos_drawer", { auth_token: receiverAuth,
+        const registered = await dbQuiet(drawerRpc("register_pos_drawer", { auth_token: receiverAuth,
           p_device_id: local.deviceId, p_secret: local.secret, p_label: local.settings.printer }), null);
         if (!registered?.ok) return;
         drawerReceiverRegisteredAuth = receiverAuth;
         drawerReceiverRegisteredAt = Date.now();
       }
-      const next = await dbQuiet(state.sb.rpc("claim_pos_drawer", { auth_token: state.authToken, p_device_id: local.deviceId, p_secret: local.secret }), null);
+      const next = await dbQuiet(drawerRpc("claim_pos_drawer", { auth_token: receiverAuth, p_device_id: local.deviceId, p_secret: local.secret }), null);
       if (!next?.command?.id) return;
       if (state.authToken !== receiverAuth || !state.currentUser) return;
       let accepted = false, error = "";
       try { await cashDrawerRequest("POST", local.settings); accepted = true; }
       catch (failure) { error = String(failure.message || "No se pudo enviar la orden a la impresora POS."); }
       // A claimed command is never pulsed again, even if its acknowledgment is interrupted.
-      await retryQuiet(() => state.sb.rpc("finish_pos_drawer", { auth_token: state.authToken, p_device_id: local.deviceId,
-        p_secret: local.secret, p_command_id: next.command.id, p_accepted: accepted, p_error: error }), 3);
+      // Acknowledging a completed pulse must not hold the next command behind
+      // network retries. Only the acknowledgement is retried, never the pulse.
+      void retryQuiet(() => drawerRpc("finish_pos_drawer", { auth_token: receiverAuth, p_device_id: local.deviceId,
+        p_secret: local.secret, p_command_id: next.command.id, p_accepted: accepted, p_error: error }), 3).catch(() => {});
       if (!accepted) toast(error, "error", "drawer-command:" + next.command.id);
     } catch (_) { drawerReceiverData = null; }
     finally {
@@ -2807,7 +2823,7 @@ const App = (() => {
     notifyReceiver("wake");
     let data = null, error = null;
     for (let attempt = 0; attempt < 4; attempt++) {
-      ({ data, error } = await state.sb.rpc("request_pos_drawer", { auth_token: state.authToken, p_command_id: id, p_device_id: drawerReceiverData?.deviceId || null }));
+      ({ data, error } = await drawerRpc("request_pos_drawer", { auth_token: state.authToken, p_command_id: id, p_device_id: drawerReceiverData?.deviceId || null }));
       if (data?.command?.id || !/No hay una caja conectada/i.test(error?.message || "")) break;
       if (!await signal) break;
       notifyReceiver("wake");
@@ -2818,7 +2834,7 @@ const App = (() => {
     toast("Orden enviada a " + (data.device || "la caja conectada") + ". Esperando confirmación…", "ok", "remote-drawer:" + id);
     for (let attempt = 0; attempt < 16; attempt++) {
       if (attempt) await new Promise((resolve) => setTimeout(resolve, attempt < 5 ? 200 : 650));
-      const result = await dbQuiet(state.sb.rpc("get_pos_drawer_command", { auth_token: state.authToken, p_command_id: id }), null);
+      const result = await dbQuiet(drawerRpc("get_pos_drawer_command", { auth_token: state.authToken, p_command_id: id }), null);
       if (result?.command?.status === "accepted") { toast("El PC de la caja confirmó la orden de apertura.", "ok", "remote-drawer:" + id); return true; }
       if (["failed","expired"].includes(result?.command?.status)) throw new Error(result.command.error || "La caja no pudo recibir la orden. Comprueba el PC conectado.");
     }
@@ -2841,13 +2857,15 @@ const App = (() => {
       try { savedSettings = JSON.parse(localStorage.getItem(CASH_DRAWER_SETTINGS_KEY) || "null"); } catch (_) {}
       if (canHostCashDrawer() && savedSettings?.printer) return await sendCashDrawerPulse(savedSettings);
       let local = null;
-      if (canHostCashDrawer()) { try { local = await cashDrawerRequest("GET"); } catch (_) {} }
+      if (canHostCashDrawer()) { try { local = await cashDrawerRequest("GET", null, {statusOnly:true}); } catch (_) {} }
       if (local && !local.settings) { try { local.settings = JSON.parse(localStorage.getItem(CASH_DRAWER_SETTINGS_KEY) || "null"); } catch (_) {} }
-      if (local?.settings?.printer && local.printers?.includes(local.settings.printer)) {
+      if (local?.settings?.printer) {
         drawerReceiverData = local;
         return await sendCashDrawerPulse(local.settings);
       }
       if (localOnly) return false;
+      // Enumerate only to configure an unconfigured local controller.
+      if (local && !local.printers) { try { local = await cashDrawerRequest("GET"); } catch (_) {} }
       if (state.posFeatures?.remote_drawer && navigator.onLine) {
         try { return await openRemoteCashDrawer(); }
         catch (error) { if (!local?.printers?.length) { toast(error.message, "error", "remote-drawer-failed"); return false; } }
@@ -6697,6 +6715,62 @@ const App = (() => {
 
   let barcodeScanChain = Promise.resolve();
   let barcodeLiveRenderPending = false;
+  let barcodeInputTimer = null;
+  let barcodeInputRevision = 0;
+  let barcodeCatalogItems = null, barcodeCatalogLength = 0;
+  let barcodeCatalogIndex = new Map();
+  const getBarcodeCatalog = () => {
+    // Catalog writes replace state.items. Reuse this index across scans until
+    // a local edit or remote catalog update supplies the next array.
+    if (barcodeCatalogItems !== state.items || barcodeCatalogLength !== state.items.length) {
+      barcodeCatalogItems = state.items;
+      barcodeCatalogLength = state.items.length;
+      barcodeCatalogIndex = new Map();
+      for (const item of state.items) {
+        const code = String(item.barcode || "").trim();
+        if (!code || item.is_active === false) continue;
+        const matches = barcodeCatalogIndex.get(code) || [];
+        matches.push(item); barcodeCatalogIndex.set(code, matches);
+      }
+    }
+    return barcodeCatalogIndex;
+  };
+  const queueBarcodeInput = input => {
+    window.clearTimeout(barcodeInputTimer); barcodeInputTimer = null;
+    const code = input?.value.trim();
+    const sessionId = $("#paymentForm")?.session_id.value;
+    if (!code || input.disabled || state.paymentProcessing || !$("#paymentDialog")?.open) return false;
+    const revision = ++barcodeInputRevision;
+    input.value = "";
+    barcodeScanChain = barcodeScanChain.then(async () => {
+      const added = await addBarcodeToSale(sessionId, code);
+      // Keep a rejected scan visible for correction, including at checkout.
+      // A later scan, edit, or dialog close owns the field and must not be overwritten.
+      if (!added && barcodeInputRevision === revision && !input.value
+        && $("#paymentDialog")?.open && $("#paymentForm")?.session_id.value === sessionId) input.value = code;
+      return added;
+    })
+      .catch(error => { toast(String(error?.message || error), "error", "barcode-scan-error"); return false; });
+    return true;
+  };
+  const scheduleBarcodeInput = event => {
+    barcodeInputRevision++;
+    window.clearTimeout(barcodeInputTimer);
+    if (event.isComposing) return;
+    const input = event.currentTarget, code = input.value.trim();
+    const sessionId = $("#paymentForm")?.session_id.value;
+    if (!code) return;
+    barcodeInputTimer = window.setTimeout(() => {
+      if (document.activeElement !== input || input.value.trim() !== code
+        || $("#paymentForm")?.session_id.value !== sessionId) return;
+      const catalog = getBarcodeCatalog();
+      // Never guess an incomplete code or consume a valid short prefix of a
+      // longer product code. Enter/Tab explicitly resolves that case.
+      if (catalog.get(code)?.length !== 1) return;
+      for (const candidate of catalog.keys()) if (candidate !== code && candidate.startsWith(code)) return;
+      queueBarcodeInput(input);
+    }, 120);
+  };
   const addBarcodeToSale = async (sessionId, rawCode) => {
     const code = String(rawCode || "").trim();
     const status = $("#barcodeSaleStatus");
@@ -6704,7 +6778,7 @@ const App = (() => {
     const session = state.sessions.find(entry => entry.id === sessionId);
     if (!code || state.paymentProcessing || !isLocalWalkInSession(session) || session.status !== "open"
       || $("#paymentForm")?.session_id.value !== sessionId) return false;
-    const matches = state.items.filter(item => item.is_active !== false && String(item.barcode || "").trim() === code);
+    const matches = getBarcodeCatalog().get(code) || [];
     if (matches.length !== 1) return fail(matches.length ? "Hay más de un producto con este código. Revisa Inventario." : "Código no registrado. Agrégalo al producto en Inventario.");
     const item = matches[0];
     if (item.is_available === false) return fail("Este producto no está disponible para vender.");
@@ -13172,14 +13246,16 @@ const App = (() => {
         if (state.activeAdminSection === "service" && !$("#consumptionDialog")?.open && !$("#paymentDialog")?.open) void openPermanentIndividualSale();
       }, 0);
     });
+    $("#barcodeSaleInput")?.addEventListener("input", scheduleBarcodeInput);
+    $("#barcodeSaleInput")?.addEventListener("compositionend", scheduleBarcodeInput);
+    $("#paymentDialog")?.addEventListener("close", () => {
+      barcodeInputRevision++;
+      window.clearTimeout(barcodeInputTimer); barcodeInputTimer = null;
+    });
     $("#barcodeSaleInput")?.addEventListener("keydown", event => {
-      if (event.key !== "Enter" && event.key !== "Tab") return;
+      if (event.isComposing || (event.key !== "Enter" && event.key !== "Tab")) return;
       event.preventDefault(); event.stopPropagation();
-      const input = event.currentTarget, code = input.value.trim();
-      const sessionId = $("#paymentForm")?.session_id.value;
-      input.value = "";
-      if (code) barcodeScanChain = barcodeScanChain.then(() => addBarcodeToSale(sessionId, code))
-        .catch(error => toast(String(error?.message || error), "error", "barcode-scan-error"));
+      if (!event.repeat) queueBarcodeInput(event.currentTarget);
     });
     $("#inventoryAdjustForm")?.addEventListener("input", renderInventoryAdjustmentPreview);
     $("#inventoryAdjustForm")?.addEventListener("change", renderInventoryAdjustmentPreview);
@@ -13353,8 +13429,13 @@ const App = (() => {
       event.preventDefault();
       const form = event.currentTarget, submitter = event.submitter;
       const scanner = $("#barcodeSaleInput");
+      const pendingScan = scanner?.value.trim() ? queueBarcodeInput(scanner) : false;
       if (scanner) scanner.disabled = true;
-      try { await barcodeScanChain; await processPayment(form, submitter); }
+      try {
+        const scanned = await barcodeScanChain;
+        if (pendingScan && scanned === false) return;
+        await processPayment(form, submitter);
+      }
       finally { if (scanner) scanner.disabled = false; }
     });
     bindPaymentConfirmShortcut();

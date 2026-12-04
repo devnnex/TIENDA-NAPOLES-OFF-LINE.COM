@@ -133,6 +133,79 @@ test('Pistola: Enter agrega productos, conserva ceros y medio de pago, valida st
  assert.deepEqual(errors,[]);await context.close();}finally{await session.close();}
 });
 
+test('Pistola sin sufijo acepta solo el codigo completo inequívoco, sin duplicar Enter ni adivinar prefijos',async()=>{
+ const session=await launch(),errors=[];
+ try{const context=await session.browser.newContext(),page=await context.newPage();
+ page.on('pageerror',error=>errors.push(error.message));await boot(page,session.url);
+ await page.evaluate(()=>{
+  salesApi.state.items=[...salesApi.state.items.map((item,i)=>({...item,barcode:i?'0012345678905':'00123'})),
+   {id:'duplicate-1',name:'Duplicado1',barcode:'00999',price:100,is_active:true},
+   {id:'duplicate-2',name:'Duplicado2',barcode:'00999',price:100,is_active:true}];
+  salesApi.showAdminSection('dashboard');
+ });
+ await page.locator('#openBarcodeSale').click();const input=page.locator('#barcodeSaleInput');
+ await input.fill('00123');await page.waitForTimeout(250);
+ assert.equal(await page.locator('#paymentSaleLines [data-remove-walk-in-item]').count(),0,'A short code that prefixes a longer one needs an explicit terminator.');
+ await input.fill('0012345678905');
+ await page.waitForFunction(()=>document.querySelectorAll('#paymentSaleLines [data-remove-walk-in-item]').length===1,undefined,{timeout:2500});
+ assert.equal(await input.inputValue(),'');await input.press('Enter');await input.press('Tab');
+ assert.equal(await page.locator('#paymentSaleLines [data-remove-walk-in-item]').count(),1,'A late suffix cannot repeat an already completed scan.');
+ await input.fill('00999');await page.waitForTimeout(250);
+ assert.equal(await input.inputValue(),'00999');assert.equal(await page.locator('#paymentSaleLines [data-remove-walk-in-item]').count(),1);
+ await input.press('Enter');await page.waitForFunction(()=>document.querySelector('#barcodeSaleStatus').textContent.includes('más de un'));
+ await input.fill('000000');await page.waitForTimeout(250);
+ assert.equal(await input.inputValue(),'000000','Unknown or incomplete input stays visible for correction.');
+ await input.fill('00123');await input.press('Enter');
+ await page.waitForFunction(()=>document.querySelectorAll('#paymentSaleLines [data-remove-walk-in-item]').length===2);
+ assert.equal(await page.evaluate(()=>salesApi.state.invoiceHistory.length),0);assert.deepEqual(errors,[]);
+ await context.close();}finally{await session.close();}
+});
+
+test('El ultimo codigo sin Enter se agrega antes de cobrar; una lectura desconocida impide perder ese producto',async()=>{
+ const session=await launch();try{const context=await session.browser.newContext(),page=await context.newPage();await boot(page,session.url);
+ await page.evaluate(()=>{salesApi.state.items=salesApi.state.items.map((item,i)=>({...item,barcode:i?'0098765432109':'0012345678905'}));salesApi.showAdminSection('dashboard');});
+ await page.locator('#openBarcodeSale').click();
+ await page.locator('#barcodeSaleInput').fill('0012345678905');await page.locator('#barcodeSaleInput').press('Enter');
+ await page.waitForFunction(()=>document.querySelectorAll('#paymentSaleLines [data-remove-walk-in-item]').length===1);
+ await page.locator('#paymentForm .payment-methods label').filter({has:page.locator('input[value="transfer"]')}).click();
+ await page.evaluate(()=>{
+  const input=document.querySelector('#barcodeSaleInput');input.value='unknown';input.dispatchEvent(new Event('input',{bubbles:true}));
+  document.querySelector('#paymentForm').requestSubmit(document.querySelector('#paymentForm button[value="save"]'));
+ });
+ await page.waitForFunction(()=>document.querySelector('#barcodeSaleStatus').textContent.includes('no registrado'));
+ assert.equal(await page.evaluate(()=>salesApi.state.invoiceHistory.length),0);
+ await page.evaluate(()=>{
+  const input=document.querySelector('#barcodeSaleInput');input.value='0098765432109';input.dispatchEvent(new Event('input',{bubbles:true}));
+  document.querySelector('#paymentForm').requestSubmit(document.querySelector('#paymentForm button[value="save"]'));
+ });
+ await page.waitForFunction(()=>salesApi.state.invoiceHistory.length===1);
+ assert.equal(await page.evaluate(()=>salesApi.state.invoiceHistory[0].items.length),2);
+ assert.equal(await page.evaluate(()=>salesApi.state.inventoryMeta.p.stock),99999);
+ assert.equal(await page.evaluate(()=>salesApi.state.inventoryMeta.q.stock),99999);
+ await context.close();}finally{await session.close();}
+});
+
+test('Un codigo rechazado por Enter o por falta de stock queda visible; corregirlo no pierde la venta',async()=>{
+ const session=await launch();try{const context=await session.browser.newContext(),page=await context.newPage();await boot(page,session.url);
+ await page.evaluate(()=>{salesApi.state.items=salesApi.state.items.map((item,i)=>({...item,barcode:i?'0098765432109':'0012345678905'}));salesApi.showAdminSection('dashboard');});
+ await page.locator('#openBarcodeSale').click();const input=page.locator('#barcodeSaleInput');
+ await input.fill('0012345678905');await input.press('Enter');
+ await page.waitForFunction(()=>document.querySelectorAll('#paymentSaleLines [data-remove-walk-in-item]').length===1);
+ await page.locator('#paymentForm .payment-methods label').filter({has:page.locator('input[value="transfer"]')}).click();
+ await input.fill('unknown');await input.press('Enter');await page.waitForFunction(()=>document.querySelector('#barcodeSaleStatus').textContent.includes('no registrado'));
+ assert.equal(await input.inputValue(),'unknown');
+ await page.locator('#paymentForm button[value="save"]').click();
+ assert.equal(await page.evaluate(()=>salesApi.state.invoiceHistory.length),0);
+ await page.evaluate(()=>salesApi.state.inventoryMeta.q.stock=0);
+ await input.fill('0098765432109');await page.waitForFunction(()=>document.querySelector('#barcodeSaleStatus').textContent.includes('existencias'));
+ assert.equal(await input.inputValue(),'0098765432109');
+ await input.fill(''); // Explicitly discard the failed reading; checkout remains available.
+ await page.locator('#paymentForm button[value="save"]').click();
+ await page.waitForFunction(()=>salesApi.state.invoiceHistory.length===1);
+ assert.equal(await page.evaluate(()=>salesApi.state.invoiceHistory[0].items.length),1);
+ await context.close();}finally{await session.close();}
+});
+
 test('Inventario: guardar y editar código de barras sin cambiar siglas, rechazar duplicados',async()=>{
  const session=await launch(),errors=[];
  try{const context=await session.browser.newContext(),page=await context.newPage();page.setDefaultTimeout(7000);
@@ -224,4 +297,27 @@ test('Pistola en jornada larga: carrito grande conserva filas, confirma en verde
  console.log('Large barcode cart scan timings (ms):',JSON.stringify(timings));
  assert.ok(timings.maxMs<300,'A scan blocked the main thread for '+timings.maxMs+' ms');
  assert.deepEqual(errors,[]);await context.close();}finally{await session.close();}
+});
+
+test('Una lectura rechazada de la pistola no se agrega ni bloquea el cobro de otra venta individual',async()=>{
+ const session=await launch();try{const context=await session.browser.newContext(),page=await context.newPage();await boot(page,session.url);
+ await page.evaluate(()=>{salesApi.state.items=salesApi.state.items.map((item,i)=>({...item,barcode:i?'0098765432109':'0012345678905'}));salesApi.showAdminSection('dashboard');});
+ await page.locator('#openBarcodeSale').click();
+ await page.locator('#barcodeSaleInput').fill('unknown');await page.locator('#barcodeSaleInput').press('Enter');
+ await page.waitForFunction(()=>document.querySelector('#barcodeSaleStatus').textContent.includes('no registrado'));
+ await page.locator('#paymentDialog [data-cancel-payment]').first().click();
+ await page.locator('.admin-sidebar a[href="#service"]').click();
+ await page.waitForFunction(()=>document.querySelector('#paymentDialog').open&&document.querySelector('#barcodeSaleEntry').hidden);
+ await page.evaluate(()=>{
+  const id=document.querySelector('#paymentForm [name="session_id"]').value;
+  const account=salesApi.state.sessions.find(row=>row.id===id);
+  account.session_items=[{id:'service-item',session_id:id,menu_item_id:'p',item_name:'Agua',quantity:1,unit_price:100,status:'served',created_at:new Date().toISOString()}];
+  salesApi.openPaymentDialog(id);
+ });
+ await page.locator('#paymentForm .payment-methods label').filter({has:page.locator('input[value="transfer"]')}).click();
+ await page.locator('#paymentForm button[value="save"]').click();
+ await page.waitForFunction(()=>salesApi.state.invoiceHistory.length===1,undefined,{timeout:2500});
+ assert.equal(await page.evaluate(()=>salesApi.state.invoiceHistory[0].items.length),1);
+ assert.equal(await page.evaluate(()=>salesApi.state.inventoryMeta.p.stock),99999);
+ await context.close();}finally{await session.close();}
 });

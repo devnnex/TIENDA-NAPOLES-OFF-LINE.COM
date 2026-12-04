@@ -84,6 +84,13 @@ function Save-DrawerState($state) {
   Move-Item -LiteralPath $temporary -Destination $drawerStatePath -Force
 }
 
+# Compilar al arrancar evita que el primer pulso espere al compilador C#.
+# Si falla, el endpoint conserva su manejo de errores y puede volver a cargarlo.
+try {
+  Add-Type -Path (Join-Path $root "cash-drawer-printer.cs") -ReferencedAssemblies "System.Drawing.dll" -ErrorAction Stop
+  $drawerBridgeLoaded = $true
+} catch { }
+
 try {
   $listener.Start()
 } catch {
@@ -177,7 +184,7 @@ try {
       }
 
       if ($request.Url.AbsolutePath -eq "/__tienda_napoles_drawer_health") {
-        Send-Text $response 200 "OK_DRAWER_V2"
+        Send-Text $response 200 "OK_DRAWER_FAST_V3"
         continue
       }
 
@@ -266,7 +273,13 @@ try {
           }
           if ($request.HttpMethod -eq "GET") {
             $drawerState = Get-DrawerState
-            Send-Json $response 200 @{ printers = @([CashDrawerPrinter]::InstalledPrinters()); settings = $drawerState.settings; deviceId = $drawerState.deviceId; secret = $drawerState.secret }
+            $status = @{ settings = $drawerState.settings; deviceId = $drawerState.deviceId; secret = $drawerState.secret }
+            # El sondeo de estado no necesita consultar todas las colas de Windows.
+            # La lista sigue disponible al abrir la configuracion (GET sin status).
+            if ($request.QueryString["status"] -ne "1") {
+              $status.printers = @([CashDrawerPrinter]::InstalledPrinters())
+            }
+            Send-Json $response 200 $status
           } else {
             if ($request.ContentLength64 -lt 1 -or $request.ContentLength64 -gt 1024) {
               Send-Json $response 400 @{ error = "Configuracion de impresora no valida." }
@@ -280,12 +293,32 @@ try {
               Send-Json $response 400 @{ error = "Selecciona una impresora y el pin del cajon." }
               continue
             }
-            [CashDrawerPrinter]::Open($name, $pin)
+            # No ejecutar un pulso que haya vencido mientras esperaba en la cola HTTP.
+            # Los clientes anteriores pueden omitir el plazo.
+            if ($null -ne $settings.PSObject.Properties["expiresAt"]) {
+              $expiry = $settings.expiresAt
+              if (($expiry -isnot [int] -and $expiry -isnot [long] -and $expiry -isnot [double] -and $expiry -isnot [decimal]) -or
+                  [double]::IsNaN([double]$expiry) -or [double]::IsInfinity([double]$expiry)) {
+                Send-Json $response 400 @{ error = "Plazo de apertura no valido." }
+                continue
+              }
+              if ([double]$expiry -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) {
+                Send-Json $response 408 @{ error = "La orden de apertura vencio. Solicita la apertura de nuevo." }
+                continue
+              }
+            }
+            if ($null -ne $settings.PSObject.Properties["expiresAt"]) {
+              [CashDrawerPrinter]::Open($name, $pin, [double]$expiry)
+            } else {
+              [CashDrawerPrinter]::Open($name, $pin)
+            }
             $drawerState = Get-DrawerState
             $drawerState.settings = @{ printer = $name; pin = $pin }
             Save-DrawerState $drawerState
             Send-Json $response 200 @{ accepted = $true; printer = $name }
           }
+        } catch [System.TimeoutException] {
+          Send-Json $response 408 @{ error = "La orden de apertura vencio antes de enviar el pulso." }
         } catch {
           Send-Json $response 503 @{ error = "No se pudo enviar la orden al cajon. Verifica la impresora POS, su conexion y el pin seleccionado." }
         }

@@ -307,7 +307,7 @@ test('Una lectura rechazada de la pistola no se agrega ni bloquea el cobro de ot
  await page.waitForFunction(()=>document.querySelector('#barcodeSaleStatus').textContent.includes('no registrado'));
  await page.locator('#paymentDialog [data-cancel-payment]').first().click();
  await page.locator('.admin-sidebar a[href="#service"]').click();
- await page.waitForFunction(()=>document.querySelector('#paymentDialog').open&&document.querySelector('#barcodeSaleEntry').hidden);
+ await page.waitForFunction(()=>document.querySelector('#paymentDialog').open&&!document.querySelector('#barcodeSaleEntry').hidden);
  await page.evaluate(()=>{
   const id=document.querySelector('#paymentForm [name="session_id"]').value;
   const account=salesApi.state.sessions.find(row=>row.id===id);
@@ -319,5 +319,70 @@ test('Una lectura rechazada de la pistola no se agrega ni bloquea el cobro de ot
  await page.waitForFunction(()=>salesApi.state.invoiceHistory.length===1,undefined,{timeout:2500});
  assert.equal(await page.evaluate(()=>salesApi.state.invoiceHistory[0].items.length),1);
  assert.equal(await page.evaluate(()=>salesApi.state.inventoryMeta.p.stock),99999);
+ await context.close();}finally{await session.close();}
+});
+
+test('Venta individual lateral escanea igual que Inicio: Enter, Tab y sin sufijo, con total, stock y cobro correctos',async()=>{
+ const session=await launch(),errors=[];
+ try{for(const width of [1440,390]){
+  const context=await session.browser.newContext({viewport:{width,height:1000}}),page=await context.newPage();
+  page.on('pageerror',error=>errors.push(error.message));await boot(page,session.url);
+  await page.evaluate(()=>{
+   salesApi.state.items=salesApi.state.items.map((item,i)=>({...item,barcode:i?'0098765432109':'0012345678905'}));
+   salesApi.state.inventoryMeta.p.stock=2;
+  });
+  await page.locator('.admin-sidebar a[href="#service"]').click();
+  await page.waitForFunction(()=>document.querySelector('#paymentDialog').open);
+  assert.equal(await page.locator('#barcodeSaleEntry').isVisible(),true,'Venta individual must expose the same scanner as Inicio.');
+  await page.waitForFunction(()=>document.activeElement?.id==='barcodeSaleInput');
+  const id=await page.locator('#paymentForm [name="session_id"]').inputValue();
+  const input=page.locator('#barcodeSaleInput');
+  await page.locator('#paymentForm .payment-methods label').filter({has:page.locator('input[value="transfer"]')}).click();
+  await input.fill('0012345678905');await input.press('Enter');
+  await page.waitForFunction(()=>document.querySelectorAll('#paymentSaleLines [data-remove-walk-in-item]').length===1);
+  assert.match(await page.locator('#paymentSaleLines').innerText(),/Agua/);
+  await input.fill('0098765432109');await input.press('Tab');
+  await page.waitForFunction(()=>document.querySelectorAll('#paymentSaleLines [data-remove-walk-in-item]').length===2);
+  await input.fill('0012345678905');
+  await page.waitForFunction(()=>document.querySelectorAll('#paymentSaleLines [data-remove-walk-in-item]').length===3);
+  assert.match(await page.locator('#paymentTotal').innerText(),/1[.,]100/);
+  assert.equal(await page.locator('#paymentForm [name="payment_method"]:checked').inputValue(),'transfer');
+  assert.equal(await page.evaluate(()=>salesApi.state.inventoryMeta.p.stock),2);
+  assert.equal(await page.evaluate(()=>salesApi.state.invoiceHistory.length),0,'Scanning must never charge.');
+  await input.fill('0012345678905');await input.press('Enter');
+  await page.waitForFunction(()=>document.querySelector('#barcodeSaleStatus').textContent.includes('existencias'));
+  assert.equal(await page.locator('#paymentSaleLines [data-remove-walk-in-item]').count(),3);
+  await input.fill('unknown');await input.press('Enter');
+  await page.waitForFunction(()=>document.querySelector('#barcodeSaleStatus').textContent.includes('no registrado'));
+  await input.fill('');
+  await page.locator('.admin-sidebar a[href="#dashboard"]').click();
+  await page.locator('.admin-sidebar a[href="#service"]').click();
+  await page.waitForFunction(()=>document.querySelector('#paymentDialog').open);
+  assert.equal(await page.locator('#paymentForm [name="session_id"]').inputValue(),id);
+  assert.equal(await page.locator('#paymentSaleLines [data-remove-walk-in-item]').count(),3);
+  await page.locator('#paymentForm .payment-methods label').filter({has:page.locator('input[value="transfer"]')}).click();
+  await page.locator('#paymentForm button[value="save"]').click();
+  await page.waitForFunction(()=>salesApi.state.invoiceHistory.length===1);
+  assert.equal(await page.evaluate(()=>salesApi.state.inventoryMeta.p.stock),0);
+  assert.equal(await page.evaluate(()=>salesApi.state.inventoryMeta.q.stock),99999);
+  assert.equal(await page.evaluate(id=>salesApi.state.invoiceHistory.filter(row=>row.sessionId===id).length,id),1);
+  await page.waitForFunction(old=>document.querySelector('#paymentDialog').open&&document.querySelector('#paymentForm [name="session_id"]').value!==old,id);
+  assert.equal(await page.locator('#barcodeSaleEntry').isVisible(),true,'The next sale must also accept scans.');
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  await context.close();
+ }assert.deepEqual(errors,[]);}finally{await session.close();}
+});
+
+test('Un escaneo en Venta individual dibuja inmediatamente producto y total sin reiniciar el medio de pago',async()=>{
+ const session=await launch();try{const context=await session.browser.newContext(),page=await context.newPage();await boot(page,session.url);
+ await page.evaluate(()=>{salesApi.state.items=salesApi.state.items.map((item,i)=>({...item,barcode:i?'0098765432109':'0012345678905'}));});
+ await page.locator('.admin-sidebar a[href="#service"]').click();
+ await page.waitForFunction(()=>document.querySelector('#paymentDialog').open);
+ await page.locator('#paymentForm .payment-methods label').filter({has:page.locator('input[value="transfer"]')}).click();
+ assert.equal(await page.evaluate(()=>salesApi.addBarcodeToSale(document.querySelector('#paymentForm [name="session_id"]').value,'0012345678905')),true);
+ assert.equal(await page.locator('#paymentSaleLines [data-remove-walk-in-item]').count(),1);
+ assert.match(await page.locator('#paymentSaleLines').innerText(),/Agua/);
+ assert.match(await page.locator('#paymentTotal').innerText(),/100/);
+ assert.equal(await page.locator('#paymentForm [name="payment_method"]:checked').inputValue(),'transfer');
  await context.close();}finally{await session.close();}
 });

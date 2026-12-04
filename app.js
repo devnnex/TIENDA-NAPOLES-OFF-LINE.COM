@@ -6691,8 +6691,9 @@ const App = (() => {
     dialog.dataset.inlineCheckout = inline ? "1" : "0";
     if (!dialog.open) inline ? dialog.show() : dialog.showModal();
     const scanner = $("#barcodeSaleEntry");
-    if (scanner) scanner.hidden = session.checkout_surface !== "barcode";
-    if (session.checkout_surface === "barcode") {
+    const acceptsBarcode = ["barcode", "service"].includes(session.checkout_surface);
+    if (scanner) scanner.hidden = !acceptsBarcode;
+    if (acceptsBarcode) {
       $("#barcodeSaleStatus").textContent = "Escanea un producto para agregarlo a esta venta.";
       window.setTimeout(() => $("#barcodeSaleInput")?.focus({ preventScroll: true }), 0);
     }
@@ -6793,7 +6794,7 @@ const App = (() => {
     state.individualProductFlashes ||= new WeakMap();
     (result.items || []).forEach(line => state.individualProductFlashes.set(line, Date.now() + 2200));
     state.lastBarcodeScan = { sessionId, itemId: result.items?.at(-1)?.id };
-    if (state.activeAdminSection === "dashboard" && $("#paymentForm")?.session_id.value === sessionId) {
+    if (["dashboard", "service"].includes(state.activeAdminSection) && $("#paymentForm")?.session_id.value === sessionId) {
       // Update totals without resetting the selected payment method or cash input.
       const updated = state.sessions.find(entry => entry.id === sessionId);
       $("#paymentForm").dataset.hasItems = "1";

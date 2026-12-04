@@ -7,7 +7,8 @@ const path = require('node:path');
 const test = require('node:test');
 
 test('el iniciador exige drawer V3 y verifica ruta y contenido antes de identificar un servidor anterior', { skip: process.platform !== 'win32' }, async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'napoles-drawer-health-'));
+  // Windows runners can expose TEMP as RUNNER~1 while .NET expands its path.
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'napoles-drawer-health-')));
   const admin = 'fixture-admin-drawer-health';
   fs.writeFileSync(path.join(directory, 'admin.html'), admin);
   const responses = [

@@ -2848,8 +2848,8 @@ const App = (() => {
   };
 
   const openCashDrawer = async ({ localOnly = false } = {}) => {
-    if (!state.currentUser || !state.authToken || drawerOpenBusy) return false;
-    drawerOpenBusy = true;
+    if (!state.currentUser || !state.authToken || (!localOnly && drawerOpenBusy)) return false;
+    if (!localOnly) drawerOpenBusy = true;
     try {
       if (window.posCashDrawer?.open) return await openLocalCashDrawer();
       if (drawerReceiverData?.settings) return await sendCashDrawerPulse(drawerReceiverData.settings);
@@ -2873,7 +2873,7 @@ const App = (() => {
       if (local?.printers?.length) { await configureCashDrawer(); return false; }
       toast("No hay una caja conectada. Abre el offline en el PC de la caja, configura la impresora e inicia sesión.", "error", "cash-drawer-unavailable");
       return false;
-    } finally { drawerOpenBusy = false; }
+    } finally { if (!localOnly) drawerOpenBusy = false; }
   };
 
   const getAppsScriptUrl = () => String(APPS_SCRIPT_CONFIG.webAppUrl || "").trim();
@@ -11314,9 +11314,9 @@ const App = (() => {
   };
 
   const reflectInvoiceInIncomeReport = (invoice) => {
-    if (state.incomeReport?.backendSearch) return;
+    if (state.incomeReport?.backendSearch || (!state.incomeReport && state.activeAdminSection !== "income")) return;
     const filters = incomeFiltersFromForm();
-    const localRecord = localIncomeRecords(filters)
+    const localRecord = localIncomeRecords(filters, [invoice])
       .find((record) => String(record.saleId) === String(invoice.id || invoice.sessionId));
     if (!localRecord) return;
     state.incomeRequestId = Number(state.incomeRequestId || 0) + 1;
@@ -11342,7 +11342,8 @@ const App = (() => {
   const applyInvoiceToInventory = (invoice) => {
     if (state.invoiceHistory.some((entry) => entry.sessionId === invoice.sessionId)) return false;
     state.invoiceHistory.push(invoice);
-    persistInvoiceHistory();
+    // commitCheckout persists the final accepted history once in its atomic batch.
+    if (!checkoutBatch) persistInvoiceHistory();
     reflectInvoiceInIncomeReport(invoice);
     enqueueAppsScriptJob("record_sale", { invoice }, `sale:${invoice.sessionId}`);
     return true;
@@ -11719,6 +11720,7 @@ const App = (() => {
         state.checkoutClosures = readLocalJson(CHECKOUT_CLOSURES_KEY, state.checkoutClosures || {});
         const intents = Object.values(readLocalJson(CHECKOUT_INTENTS_KEY, {}));
         for (const intent of intents) {
+          if (checkoutSubmissionBusy) break;
           if (!await finishCheckoutIntent(intent, { silent: true })) continue;
           toast("Se recuperó el cobro pendiente de " + intent.invoice.number + ".", "ok", "checkout-recovered:" + intent.session.id);
         }
@@ -11727,6 +11729,7 @@ const App = (() => {
         state.sessions.forEach(session => candidates.set(String(session.id), session));
         state.checkoutReconciliationAttempts ||= new Map();
         for (const [id, session] of candidates) {
+          if (checkoutSubmissionBusy) break;
           const invoice = state.invoiceHistory.find(row => String(row.sessionId) === id);
           if (!invoice || !checkoutInvoiceMatches(invoice, session)) continue;
           if (state.checkoutClosures?.[id]?.signature === checkoutSessionSignature(session)) {
@@ -11749,6 +11752,59 @@ const App = (() => {
     } finally { checkoutRecoveryBusy = false; completeRecovery(); }
   };
 
+  // Validate the visible account before any storage, network, report or print work.
+  // Financial validation runs again after hydration; opening hardware never confirms a sale.
+  const validatePaymentRequest = (form, { preview = false } = {}) => {
+    const session = state.sessions.find((entry) => entry.id === form.session_id.value);
+    if (!session) {
+      if (!preview) toast("La cuenta ya no esta abierta.", "error", "payment-session-missing");
+      return;
+    }
+    if (!(session.session_items || []).some((item) => item.status !== "cancelled")) {
+      if (!preview) toast("Agrega al menos un producto antes de cobrar.", "error", `empty-payment:${session.id}`);
+      return;
+    }
+    const checkoutPaid = sessionPaid(session);
+    const checkoutBase = integerMoney(sessionTotals(session).total);
+    if (checkoutPaid > checkoutBase) { if (!preview) toast("Los abonos superan el consumo actual. Revisa la cuenta antes de cobrar.", "error", "payment-credit"); return; }
+    const expectedBalance = Math.max(0, checkoutBase + Number(state.activePaymentTip || 0) - checkoutPaid);
+    if ((state.activePaymentBase != null && checkoutBase !== state.activePaymentBase) || expectedBalance !== integerMoney(state.activePaymentTotal)) {
+      if (preview) return;
+      state.activePaymentBase = checkoutBase; updatePaymentTipChoice();
+      const lines = $("#paymentSaleLines");
+      if (lines) lines.innerHTML = (session.session_items || []).filter((row) => row.status !== "cancelled").map((row) => '<div><span>' + row.quantity + ' × ' + escapeHTML(row.item_name) + '</span><strong>' + money(Number(row.quantity) * Number(row.unit_price)) + '</strong></div>').join('');
+      if (!preview) toast("La cuenta cambió en otra sesión. Revisa el saldo actualizado y confirma nuevamente.", "error", "payment-refreshed"); return;
+    }
+    if (tipsEnabled() && !form.tip_choice?.value) {
+      if (!preview) toast("Selecciona si el cliente paga con o sin propina.", "error", "tip-choice-required");
+      if (!preview) form.querySelector('input[name="tip_choice"]')?.focus({ preventScroll: true });
+      return;
+    }
+    const payment = paymentFromForm(form);
+    if (!payment) {
+      if (!preview) toast("En pago mixto usa dos medios diferentes y distribuye exactamente el total.", "error", "invalid-mixed-payment");
+      return;
+    }
+    if (payment.method === "cash" && currencyInputNumber(form.cash_received) < integerMoney(state.activePaymentTotal)) {
+      if (!preview) toast("El dinero recibido no alcanza para cubrir el total.", "error", "insufficient-cash");
+      if (!preview) form.cash_received.focus({ preventScroll: true });
+      return;
+    }
+    return { session, payment, checkoutPaid };
+  };
+
+  // Keep only active accounts. A failed/uncertain pulse is never retried by checkout.
+  // The explicit drawer button remains available to the operator.
+  const checkoutDrawerRequests = new Set();
+  const requestPaymentDrawer = (session, payment) => {
+    const activeIds = new Set(state.sessions.map(row => String(row.id)));
+    for (const id of checkoutDrawerRequests) if (!activeIds.has(id)) checkoutDrawerRequests.delete(id);
+    const id = String(session.id);
+    if (checkoutDrawerRequests.has(id) || !payment.payments.some(row => row.method === "cash" && Number(row.amount) > 0)) return;
+    checkoutDrawerRequests.add(id);
+    void openCashDrawer({ localOnly: true }).catch(() => {});
+  };
+
   let checkoutSubmissionBusy = false;
   const processPayment = async (form, submitter) => {
     if (state.paymentProcessing || checkoutSubmissionBusy) return;
@@ -11757,6 +11813,18 @@ const App = (() => {
     // being silently discarded. Recovery cannot restart while this is queued.
     if (checkoutRecoveryBusy) await checkoutRecoveryDone;
     try { return await withCheckoutLock(async () => {
+      // The checkout lock serializes dispatch with financial work in other tabs.
+      // Known invoices/intents are recovery operations and must not open hardware.
+      const knownId = String(form.session_id.value);
+      const knownSale = state.invoiceHistory.some(row => String(row.sessionId) === knownId)
+        || state.checkoutClosures?.[knownId] || readLocalJson(CHECKOUT_INTENTS_KEY, {})[knownId];
+      if (!knownSale) {
+        const validated = validatePaymentRequest(form, { preview: true });
+        // Hydration/recovery still runs when the visible form is stale or invalid.
+        // Only a valid visible payment may request the hardware ahead of it.
+        if (validated && !paidInventoryPlan(validated.session).some(entry => inventoryFor(entry.item).stock < entry.quantity))
+          requestPaymentDrawer(validated.session, validated.payment);
+      }
       // Another tab may have completed this account while this form was open.
       await Promise.all([INVENTORY_STORAGE_KEY, INVOICE_STORAGE_KEY, INVENTORY_MOVEMENTS_STORAGE_KEY,
         APPS_SCRIPT_OUTBOX_KEY, CHECKOUT_INTENTS_KEY, CHECKOUT_CLOSURES_KEY].map(hydrateDurableKey));
@@ -11812,40 +11880,9 @@ const App = (() => {
 
   const performPayment = async (form, submitter) => {
     if (state.paymentProcessing) return;
-    const session = state.sessions.find((entry) => entry.id === form.session_id.value);
-    if (!session) {
-      toast("La cuenta ya no esta abierta.", "error", "payment-session-missing");
-      return;
-    }
-    if (!(session.session_items || []).some((item) => item.status !== "cancelled")) {
-      toast("Agrega al menos un producto antes de cobrar.", "error", `empty-payment:${session.id}`);
-      return;
-    }
-    const checkoutPaid = sessionPaid(session);
-    const checkoutBase = integerMoney(sessionTotals(session).total);
-    if (checkoutPaid > checkoutBase) { toast("Los abonos superan el consumo actual. Revisa la cuenta antes de cobrar.", "error", "payment-credit"); return; }
-    const expectedBalance = Math.max(0, checkoutBase + Number(state.activePaymentTip || 0) - checkoutPaid);
-    if ((state.activePaymentBase != null && checkoutBase !== state.activePaymentBase) || expectedBalance !== integerMoney(state.activePaymentTotal)) {
-      state.activePaymentBase = checkoutBase; updatePaymentTipChoice();
-      const lines = $("#paymentSaleLines");
-      if (lines) lines.innerHTML = (session.session_items || []).filter((row) => row.status !== "cancelled").map((row) => '<div><span>' + row.quantity + ' × ' + escapeHTML(row.item_name) + '</span><strong>' + money(Number(row.quantity) * Number(row.unit_price)) + '</strong></div>').join('');
-      toast("La cuenta cambió en otra sesión. Revisa el saldo actualizado y confirma nuevamente.", "error", "payment-refreshed"); return;
-    }
-    if (tipsEnabled() && !form.tip_choice?.value) {
-      toast("Selecciona si el cliente paga con o sin propina.", "error", "tip-choice-required");
-      form.querySelector('input[name="tip_choice"]')?.focus({ preventScroll: true });
-      return;
-    }
-    const payment = paymentFromForm(form);
-    if (!payment) {
-      toast("En pago mixto usa dos medios diferentes y distribuye exactamente el total.", "error", "invalid-mixed-payment");
-      return;
-    }
-    if (payment.method === "cash" && currencyInputNumber(form.cash_received) < integerMoney(state.activePaymentTotal)) {
-      toast("El dinero recibido no alcanza para cubrir el total.", "error", "insufficient-cash");
-      form.cash_received.focus({ preventScroll: true });
-      return;
-    }
+    const validated = validatePaymentRequest(form);
+    if (!validated) return;
+    const { session, payment, checkoutPaid } = validated;
     const shouldPrint = submitter?.value === "print";
     const receiptWindow = shouldPrint ? window.open("", "_blank", "width=420,height=720") : null;
     const buttons = $$('button[type="submit"]', form);
@@ -11863,6 +11900,7 @@ const App = (() => {
       state.paymentProcessing = false;
       return;
     }
+    requestPaymentDrawer(session, payment);
     try {
     const createdAt = new Date().toISOString();
     const totals = sessionTotals(session);
@@ -11875,6 +11913,7 @@ const App = (() => {
       tip: tipAmount,
       total: integerMoney(totals.total) + tipAmount
     };
+    const accountPayments = aggregateAccountPayments(session, payment.payments);
     const invoice = {
       id: session.id,
       number: `TN-${new Date(createdAt).toISOString().slice(0, 10).replace(/-/g, "")}-${sessionReference(session)}`,
@@ -11886,8 +11925,8 @@ const App = (() => {
       createdAt,
       payerName: session.payer_name || "",
       waiterName: state.currentUser?.full_name || session.assigned_waiter?.full_name || "",
-      paymentMethod: aggregateAccountPayments(session, payment.payments).length > 1 ? "mixed" : (aggregateAccountPayments(session, payment.payments)[0]?.method || payment.method),
-      payments: aggregateAccountPayments(session, payment.payments),
+      paymentMethod: accountPayments.length > 1 ? "mixed" : (accountPayments[0]?.method || payment.method),
+      payments: accountPayments,
       prepayments: sessionPayments(session),
       remainingPaid: integerMoney(state.activePaymentTotal),
       withTip: tipAmount > 0,
@@ -11918,7 +11957,6 @@ const App = (() => {
       toast("El cobro está protegido, pero falta confirmar el cierre de la cuenta. Reintenta para recuperar la misma operación.", "error", "checkout-close-pending");
       return;
     }
-    if (payment.payments.some(row => row.method === "cash" && Number(row.amount) > 0)) void openCashDrawer({ localOnly: true });
     $("#paymentDialog")?.close();
     // Rendering and printing happen after financial commit. Their errors never roll it back.
     try {

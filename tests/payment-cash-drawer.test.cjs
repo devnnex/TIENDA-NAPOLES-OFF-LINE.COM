@@ -61,7 +61,7 @@ const setup = ({ method = 'cash', validPayment = true, validStock = true, savedL
       ? [{ method: 'cash', amount: state.activePaymentTotal / 2 }, { method: 'breb', amount: state.activePaymentTotal / 2 }]
       : [{ method, amount: state.activePaymentTotal }] } : null,
     currencyInputNumber: (input) => Number(input?.value || 0), integerMoney: (value) => Number(value),
-    paidInventoryPlan: () => [], validatePaidInventory: () => validStock,
+    paidInventoryPlan: () => validStock ? [] : [{ item: {}, quantity: 2 }], inventoryFor: () => ({ stock: 1 }), validatePaidInventory: () => validStock,
     sessionTotals: () => ({ subtotal: 100, total: 100 }), uid: () => 'invoice-1',
     sessionReference: () => 'M1', sessionLabel: () => 'Mesa 1',
     applyPaidInventoryLocally: () => {},
@@ -93,7 +93,7 @@ for (const method of ['cash', 'transfer', 'breb', 'card', 'mixed']) {
       const app = setup({ method });
       const saving = app.context.api.processPayment(app.form, { value: action });
       await new Promise(setImmediate);
-      assert.equal(app.calls.includes('drawer'), false, 'No abre hardware antes del cierre durable.');
+      assert.equal(app.calls.includes('drawer'), ['cash', 'mixed'].includes(method), 'La apertura validada precede al cierre remoto.');
       app.finishClose({ saved: { id: 'session-1' } });
       await saving;
       const expectedPulses = ['cash', 'mixed'].includes(method) ? 1 : 0;
@@ -101,7 +101,7 @@ for (const method of ['cash', 'transfer', 'breb', 'card', 'mixed']) {
       assert.equal(app.calls.filter((call) => call === 'print').length, action === 'print' ? 1 : 0);
       assert.equal(app.calls.includes('popup'), action === 'print');
       if (expectedPulses) {
-        assert.ok(app.calls.indexOf('storage') < app.calls.indexOf('drawer'));
+        assert.ok(app.calls.indexOf('drawer') < app.calls.indexOf('storage'));
         assert.ok(app.calls.indexOf('drawer') < app.calls.indexOf('render-inventory'), 'El pulso sale antes de reconstruir la interfaz.');
       }
       assert.equal(app.dialog.open, false);
@@ -149,7 +149,7 @@ test('una cuenta ya abonada por completo no vuelve a abrir la caja al cerrarla',
   assert.equal(app.calls.includes('drawer'),false);app.finishClose({});await saving;
 });
 
-for (const options of [{ validPayment: false }, { validStock: false }, { received: 99 }, { savedLocally: false }, { duplicate: true }]) {
+for (const options of [{ validPayment: false }, { validStock: false }, { received: 99 }, { duplicate: true }]) {
   test(`un cobro rechazado no abre la caja ni imprime: ${JSON.stringify(options)}`, async () => {
     const app = setup(options);
     await app.context.api.processPayment(app.form, { value: 'print' });
@@ -194,14 +194,14 @@ test('el cierre cobra solo el saldo y conserva el abono en la factura sin duplic
   assert.equal(app.calls.filter(call => call === 'drawer').length, 1);
 });
 
-test('un abono que llega mientras se guarda obliga a revisar y no imprime un saldo atrasado', async () => {
+test('un abono que llega despues de abrir obliga a revisar y no imprime un saldo atrasado', async () => {
   const app = setup({ beforeDurableSave: state => {
     state.sessions[0].session_payments = [{ id: 'abono-nuevo', amount: 40, payment_method: 'transfer' }];
   } });
   await app.context.api.processPayment(app.form, { value: 'print' });
   assert.equal(app.calls.includes('rollback'), false, 'Conserva la intención protegida para revisión.');
   assert.equal(app.calls.includes('remote-close'), false);
-  assert.equal(app.calls.includes('drawer'), false);
+  assert.equal(app.calls.filter(call => call === 'drawer').length, 1, 'Abrir no confirma ni factura el cobro.');
   assert.equal(app.calls.includes('print'), false);
   assert.equal(app.state.localSupabaseWrites, 0);
 });

@@ -26,6 +26,7 @@ test('status evita enumerar y conserva restricciones de origen, metodos y pulso 
     fs.rmSync(fixture, { recursive: true, force: true });
   });
   fs.copyFileSync(path.join(root, 'offline-server.ps1'), path.join(fixture, 'offline-server.ps1'));
+  fs.copyFileSync(path.join(root, 'cash-drawer-dispatcher.cs'), path.join(fixture, 'cash-drawer-dispatcher.cs'));
   // Toda llamada de impresora se sustituye en esta instalacion temporal; nunca usa hardware.
   fs.writeFileSync(path.join(fixture, 'cash-drawer-printer.cs'), `
 public static class CashDrawerPrinter {
@@ -59,7 +60,7 @@ public static class CashDrawerPrinter {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   assert.equal(ready, true);
-  assert.equal(await (await fetch(origin + '/__tienda_napoles_drawer_health')).text(), 'OK_DRAWER_FAST_V3');
+  assert.equal(await (await fetch(origin + '/__tienda_napoles_drawer_health')).text(), 'OK_DRAWER_PRIORITY_V4');
   const app = { 'X-Tienda-Napoles-Drawer': '1', Origin: origin };
   const url = origin + '/__tienda_napoles_drawer';
   for (const allowedOrigin of [origin, 'https://devnnex.github.io']) {

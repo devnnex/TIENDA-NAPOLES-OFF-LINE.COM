@@ -1,5 +1,23 @@
 # Instalador de Tienda Napoles Offline
 
+## Version 1.0.52 - 9 de diciembre de 2026
+
+Prioriza el pulso local de caja despues de validar el pago y antes de leer el
+historial durable, cerrar la cuenta, imprimir o actualizar reportes. Las reglas
+de guardado, stock y recuperacion siguen confirmando la venta por separado.
+Una apertura nunca se interpreta como venta guardada. Los reintentos de cierre
+no repiten el pulso. Los pagos electronicos y las reimpresiones no abren caja.
+
+El servidor incorpora cash-drawer-dispatcher.cs: una cola acotada y un runspace
+dedicado atienden POST/OPTIONS y estado operativo de caja sin esperar archivos,
+login ni enumeracion de impresoras. El iniciador exige OK_DRAWER_PRIORITY_V4
+para reemplazar el servidor anterior. Las ordenes vencidas no se ejecutan.
+La configuracion se escribe solo cuando cambia. No requiere SQL ni Apps Script.
+
+Usa cache de interfaz v94. El push de AppVersion compila y publica el instalador
+1.0.52 desde ese commit. El publicador verifica el archivo antes de marcar latest;
+la landing consulta releases/latest al cargar y al descargar.
+
 ## Version 1.0.48 - 2 de diciembre de 2026
 
 Respeta la visibilidad de cuentas tecnicas definida por el servidor, tambien

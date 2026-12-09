@@ -5,8 +5,8 @@ param(
 $ErrorActionPreference = "Stop"
 $root = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $rootPrefix = $root.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
-$listener = New-Object System.Net.HttpListener
-$listener.Prefixes.Add("http://127.0.0.1:$Port/")
+Add-Type -Path (Join-Path $root "cash-drawer-dispatcher.cs") -ErrorAction Stop
+$listener = New-Object CashDrawerDispatcher($Port)
 
 function Get-ContentType([string]$path) {
   switch ([System.IO.Path]::GetExtension($path).ToLowerInvariant()) {
@@ -84,6 +84,102 @@ function Save-DrawerState($state) {
   Move-Item -LiteralPath $temporary -Destination $drawerStatePath -Force
 }
 
+
+function Invoke-DrawerRequest($context) {
+  $request = $context.Request
+  $response = $context.Response
+        $bcaOrigin = $request.Headers["Origin"] -eq "https://devnnex.github.io"
+        if ($bcaOrigin -and [System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address)) {
+          $response.Headers["Access-Control-Allow-Origin"] = "https://devnnex.github.io"
+          $response.Headers["Vary"] = "Origin"
+          if ($request.HttpMethod -eq "OPTIONS") {
+            $response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            $response.Headers["Access-Control-Allow-Headers"] = "Content-Type, X-Tienda-Napoles-Drawer"
+            $response.Headers["Access-Control-Allow-Private-Network"] = "true"
+            $response.StatusCode = 204
+            return
+          }
+        }
+        $sameOrigin = $request.Headers["Origin"] -eq "http://127.0.0.1:$Port" -or
+          ($request.HttpMethod -eq "GET" -and (
+            $request.Headers["Sec-Fetch-Site"] -eq "same-origin" -or
+            ($request.UrlReferrer -and $request.UrlReferrer.GetLeftPart([System.UriPartial]::Authority) -eq "http://127.0.0.1:$Port")
+          ))
+        $fromApp = $request.Headers["X-Tienda-Napoles-Drawer"] -eq "1"
+        if ((-not $sameOrigin -and -not $bcaOrigin) -or -not $fromApp -or -not [System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address)) {
+          Send-Json $response 403 @{ error = "Solicitud local no autorizada." }
+          return
+        }
+        if ($request.HttpMethod -ne "GET" -and $request.HttpMethod -ne "POST") {
+          Send-Json $response 405 @{ error = "Metodo no permitido." }
+          return
+        }
+        try {
+          if (-not $drawerBridgeLoaded) {
+            Add-Type -Path (Join-Path $root "cash-drawer-printer.cs") -ReferencedAssemblies "System.Drawing.dll" -ErrorAction Stop
+            $drawerBridgeLoaded = $true
+          }
+          if ($request.HttpMethod -eq "GET") {
+            $drawerState = Get-DrawerState
+            $status = @{ settings = $drawerState.settings; deviceId = $drawerState.deviceId; secret = $drawerState.secret }
+            # El sondeo de estado no necesita consultar todas las colas de Windows.
+            # La lista sigue disponible al abrir la configuracion (GET sin status).
+            if ($request.QueryString["status"] -ne "1") {
+              $status.printers = @([CashDrawerPrinter]::InstalledPrinters())
+            }
+            Send-Json $response 200 $status
+          } else {
+            if ($request.ContentLength64 -lt 1 -or $request.ContentLength64 -gt 1024) {
+              Send-Json $response 400 @{ error = "Configuracion de impresora no valida." }
+              return
+            }
+            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+            $settings = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop
+            $name = [string]$settings.printer
+            $pin = [int]$settings.pin
+            if ([string]::IsNullOrWhiteSpace($name) -or $null -eq $settings.pin -or ($pin -ne 0 -and $pin -ne 1)) {
+              Send-Json $response 400 @{ error = "Selecciona una impresora y el pin del cajon." }
+              return
+            }
+            # No ejecutar un pulso que haya vencido mientras esperaba en la cola HTTP.
+            # Los clientes anteriores pueden omitir el plazo.
+            if ($null -ne $settings.PSObject.Properties["expiresAt"]) {
+              $expiry = $settings.expiresAt
+              if (($expiry -isnot [int] -and $expiry -isnot [long] -and $expiry -isnot [double] -and $expiry -isnot [decimal]) -or
+                  [double]::IsNaN([double]$expiry) -or [double]::IsInfinity([double]$expiry)) {
+                Send-Json $response 400 @{ error = "Plazo de apertura no valido." }
+                return
+              }
+              if ([double]$expiry -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) {
+                Send-Json $response 408 @{ error = "La orden de apertura vencio. Solicita la apertura de nuevo." }
+                return
+              }
+            }
+            if ($null -ne $settings.PSObject.Properties["expiresAt"]) {
+              [CashDrawerPrinter]::Open($name, $pin, [double]$expiry)
+            } else {
+              [CashDrawerPrinter]::Open($name, $pin)
+            }
+            $drawerState = Get-DrawerState
+            if ($drawerState.settings.printer -ne $name -or [int]$drawerState.settings.pin -ne $pin) {
+              $drawerState.settings = @{ printer = $name; pin = $pin }
+              Save-DrawerState $drawerState
+            }
+            Send-Json $response 200 @{ accepted = $true; printer = $name }
+          }
+        } catch [System.TimeoutException] {
+          Send-Json $response 408 @{ error = "La orden de apertura vencio antes de enviar el pulso." }
+        } catch {
+          Send-Json $response 503 @{ error = "No se pudo enviar la orden al cajon. Verifica la impresora POS, su conexion y el pin seleccionado." }
+        }
+        return
+}
+
+# The runspace shares compiled printer types but owns its request handling.
+# It performs no login, printer enumeration, static file or financial work.
+$drawerWorker = $null
+$drawerWorkerRunspace = $null
+$drawerWorkerResult = $null
 # Compilar al arrancar evita que el primer pulso espere al compilador C#.
 # Si falla, el endpoint conserva su manejo de errores y puede volver a cargarlo.
 try {
@@ -92,6 +188,40 @@ try {
 } catch { }
 
 try {
+  # Create controller identity once before either worker can read it.
+  $null = Get-DrawerState
+  $drawerWorkerRunspace = [runspacefactory]::CreateRunspace()
+  $drawerWorkerRunspace.Open()
+  $drawerWorker = [powershell]::Create()
+  $drawerWorker.Runspace = $drawerWorkerRunspace
+  $workerScript = @'
+param($dispatcher, $applicationRoot, $serverPort, $statePath, $bridgeLoaded, $definitions)
+$ErrorActionPreference = "Stop"
+$root = $applicationRoot
+$Port = $serverPort
+$drawerStatePath = $statePath
+$drawerBridgeLoaded = $bridgeLoaded
+. ([scriptblock]::Create($definitions))
+$dispatcher.PriorityReady = $true
+while ($true) {
+  $context = $dispatcher.GetPriorityContext()
+  if ($null -eq $context) { break }
+  try {
+    $context.Response.Headers["Cache-Control"] = "no-cache"
+    $context.Response.KeepAlive = $false
+    Invoke-DrawerRequest $context
+  } catch {
+    try { Send-Json $context.Response 503 @{ error = "No se pudo procesar la orden de caja." } } catch { }
+  } finally {
+    try { $context.Response.Close() } catch { }
+  }
+}
+'@
+  $definitions = @("Send-Json", "Get-DrawerState", "Save-DrawerState", "Invoke-DrawerRequest") | ForEach-Object {
+    "function " + $_ + " {" + (Get-Item ("Function:\" + $_)).Definition + "}"
+  }
+  $null = $drawerWorker.AddScript($workerScript).AddArgument($listener).AddArgument($root).AddArgument($Port).AddArgument($drawerStatePath).AddArgument($drawerBridgeLoaded).AddArgument(($definitions -join [Environment]::NewLine))
+  $drawerWorkerResult = $drawerWorker.BeginInvoke()
   $listener.Start()
 } catch {
   exit 2
@@ -102,6 +232,7 @@ try {
     $context = $null
     try {
       $context = $listener.GetContext()
+      if ($null -eq $context) { break }
       $request = $context.Request
       $response = $context.Response
       $response.Headers["Cache-Control"] = "no-cache"
@@ -184,7 +315,9 @@ try {
       }
 
       if ($request.Url.AbsolutePath -eq "/__tienda_napoles_drawer_health") {
-        Send-Text $response 200 "OK_DRAWER_FAST_V3"
+        if ($listener.PriorityReady -and -not $drawerWorkerResult.IsCompleted) {
+          Send-Text $response 200 "OK_DRAWER_PRIORITY_V4"
+        } else { Send-Text $response 503 "DRAWER_NOT_READY" }
         continue
       }
 
@@ -240,88 +373,7 @@ try {
       }
 
       if ($request.Url.AbsolutePath -eq "/__tienda_napoles_drawer") {
-        $bcaOrigin = $request.Headers["Origin"] -eq "https://devnnex.github.io"
-        if ($bcaOrigin -and [System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address)) {
-          $response.Headers["Access-Control-Allow-Origin"] = "https://devnnex.github.io"
-          $response.Headers["Vary"] = "Origin"
-          if ($request.HttpMethod -eq "OPTIONS") {
-            $response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-            $response.Headers["Access-Control-Allow-Headers"] = "Content-Type, X-Tienda-Napoles-Drawer"
-            $response.Headers["Access-Control-Allow-Private-Network"] = "true"
-            $response.StatusCode = 204
-            continue
-          }
-        }
-        $sameOrigin = $request.Headers["Origin"] -eq "http://127.0.0.1:$Port" -or
-          ($request.HttpMethod -eq "GET" -and (
-            $request.Headers["Sec-Fetch-Site"] -eq "same-origin" -or
-            ($request.UrlReferrer -and $request.UrlReferrer.GetLeftPart([System.UriPartial]::Authority) -eq "http://127.0.0.1:$Port")
-          ))
-        $fromApp = $request.Headers["X-Tienda-Napoles-Drawer"] -eq "1"
-        if ((-not $sameOrigin -and -not $bcaOrigin) -or -not $fromApp -or -not [System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address)) {
-          Send-Json $response 403 @{ error = "Solicitud local no autorizada." }
-          continue
-        }
-        if ($request.HttpMethod -ne "GET" -and $request.HttpMethod -ne "POST") {
-          Send-Json $response 405 @{ error = "Metodo no permitido." }
-          continue
-        }
-        try {
-          if (-not $drawerBridgeLoaded) {
-            Add-Type -Path (Join-Path $root "cash-drawer-printer.cs") -ReferencedAssemblies "System.Drawing.dll" -ErrorAction Stop
-            $drawerBridgeLoaded = $true
-          }
-          if ($request.HttpMethod -eq "GET") {
-            $drawerState = Get-DrawerState
-            $status = @{ settings = $drawerState.settings; deviceId = $drawerState.deviceId; secret = $drawerState.secret }
-            # El sondeo de estado no necesita consultar todas las colas de Windows.
-            # La lista sigue disponible al abrir la configuracion (GET sin status).
-            if ($request.QueryString["status"] -ne "1") {
-              $status.printers = @([CashDrawerPrinter]::InstalledPrinters())
-            }
-            Send-Json $response 200 $status
-          } else {
-            if ($request.ContentLength64 -lt 1 -or $request.ContentLength64 -gt 1024) {
-              Send-Json $response 400 @{ error = "Configuracion de impresora no valida." }
-              continue
-            }
-            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
-            $settings = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop
-            $name = [string]$settings.printer
-            $pin = [int]$settings.pin
-            if ([string]::IsNullOrWhiteSpace($name) -or $null -eq $settings.pin -or ($pin -ne 0 -and $pin -ne 1)) {
-              Send-Json $response 400 @{ error = "Selecciona una impresora y el pin del cajon." }
-              continue
-            }
-            # No ejecutar un pulso que haya vencido mientras esperaba en la cola HTTP.
-            # Los clientes anteriores pueden omitir el plazo.
-            if ($null -ne $settings.PSObject.Properties["expiresAt"]) {
-              $expiry = $settings.expiresAt
-              if (($expiry -isnot [int] -and $expiry -isnot [long] -and $expiry -isnot [double] -and $expiry -isnot [decimal]) -or
-                  [double]::IsNaN([double]$expiry) -or [double]::IsInfinity([double]$expiry)) {
-                Send-Json $response 400 @{ error = "Plazo de apertura no valido." }
-                continue
-              }
-              if ([double]$expiry -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) {
-                Send-Json $response 408 @{ error = "La orden de apertura vencio. Solicita la apertura de nuevo." }
-                continue
-              }
-            }
-            if ($null -ne $settings.PSObject.Properties["expiresAt"]) {
-              [CashDrawerPrinter]::Open($name, $pin, [double]$expiry)
-            } else {
-              [CashDrawerPrinter]::Open($name, $pin)
-            }
-            $drawerState = Get-DrawerState
-            $drawerState.settings = @{ printer = $name; pin = $pin }
-            Save-DrawerState $drawerState
-            Send-Json $response 200 @{ accepted = $true; printer = $name }
-          }
-        } catch [System.TimeoutException] {
-          Send-Json $response 408 @{ error = "La orden de apertura vencio antes de enviar el pulso." }
-        } catch {
-          Send-Json $response 503 @{ error = "No se pudo enviar la orden al cajon. Verifica la impresora POS, su conexion y el pin seleccionado." }
-        }
+        Invoke-DrawerRequest $context
         continue
       }
 
@@ -370,4 +422,6 @@ try {
 } finally {
   try { $listener.Stop() } catch {}
   try { $listener.Close() } catch {}
+  if ($null -ne $drawerWorker) { try { $drawerWorker.Stop(); $drawerWorker.Dispose() } catch {} }
+  if ($null -ne $drawerWorkerRunspace) { try { $drawerWorkerRunspace.Dispose() } catch {} }
 }

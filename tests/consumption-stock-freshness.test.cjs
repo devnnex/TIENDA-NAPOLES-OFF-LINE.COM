@@ -58,12 +58,12 @@ for(const [name,online,fresh,shouldCharge] of [['reposicion remota',true,8,true]
   const buttons=[{disabled:false}],form={session_id:{value:'s'},cash_received:{value:100}},warnings=[];let checks=0,charged=0;
   const context=vm.createContext({state,navigator:{onLine:online},window:{},$$:()=>buttons,
    sessionPaid:()=>0,sessionTotals:()=>({total:100}),integerMoney:Number,tipsEnabled:()=>false,
-   paymentFromForm:()=>({method:'cash',payments:[{method:'cash',amount:100}]}),currencyInputNumber:field=>field.value,
+   paymentFromForm:()=>({method:'cash',payments:[{method:'cash',amount:100}]}),openCashDrawer:async()=>true,currencyInputNumber:field=>field.value,
    newestSessionItems:session=>session.session_items,inventoryFor:item=>state.inventoryMeta[item.id],
    refreshConsumptionInventory:async()=>{checks++;state.inventoryMeta.p.stock=fresh;return true;},
    toast:message=>warnings.push(message),complete:()=>{charged++;state.paymentProcessing=false;buttons[0].disabled=false;}});
   const payment=section('performPayment','renderConsumptionSelection'),stop=payment.indexOf('    try {\n    const createdAt');assert.ok(stop>0);
-  vm.runInContext(section('paidInventoryPlan','applyPaidInventoryLocally')+payment.slice(0,stop)+'complete();\n};globalThis.pay=performPayment;',context);
+  vm.runInContext(section('paidInventoryPlan','applyPaidInventoryLocally')+section('validatePaymentRequest','processPayment')+payment.slice(0,stop)+'complete();\n};globalThis.pay=performPayment;',context);
   await context.pay(form,{value:'save'});assert.equal(charged>0,shouldCharge);assert.equal(checks,online?1:0);
   assert.equal(warnings.length,shouldCharge?0:1);assert.equal(buttons[0].disabled,false);assert.equal(state.paymentProcessing,false);
  });

@@ -1,5 +1,23 @@
 # Instalador de Tienda Napoles Offline
 
+## Version 1.0.54 - 10 de diciembre de 2026
+
+El formulario de acceso escucha sin esperar a la consulta del primer administrador
+ni a la instalacion del service worker. El historial local se hidrata una sola
+vez, despues de la limpieza y recuperacion segura. Las operaciones y la
+sincronizacion de esta ventana esperan a que los datos locales esten preparados.
+
+La preparacion cifrada del acceso sin internet se ejecuta en segundo plano
+despues de mostrar los controles; conserva la verificacion online del servidor.
+Cada intento comparte una sola validacion aunque se repita el envio. Las
+esperas de autenticacion y del controlador local tienen limite de ocho segundos
+y no disparan reintentos automaticos. Se conservan credenciales, permisos,
+recuperacion, colas, QR y reglas de cobro. No cambia la configuracion de logs,
+las ventanas de sondeo de Supabase ni las migraciones SQL o Apps Script.
+
+Usa cache v96. El push de AppVersion publica el instalador 1.0.54 desde este
+commit; la landing lo obtiene por releases/latest.
+
 ## Version 1.0.53 - 10 de diciembre de 2026
 
 Los QR de mesas, sus enlaces copiados, vistas previas y PDF apuntan siempre al

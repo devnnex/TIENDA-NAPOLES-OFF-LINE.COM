@@ -8,7 +8,7 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
 const start = source.indexOf('  const ADMIN_USER_CACHE_KEY =');
 const end = source.indexOf('  const sortUsers =', start);
 assert.ok(start >= 0 && end > start);
-const code = `${source.slice(start, end)}\nglobalThis.loginFlow = { waitForAdminLogin, refreshOfflineLogin };`;
+const code = `${source.slice(start, end)}\nglobalThis.loginFlow = { waitForAdminLogin, refreshOfflineLogin, startPendingOfflineEnrollment };`;
 
 const setup = ({ online, result, localResult }) => {
   const user = { id: 'user-1', username: 'jefe', full_name: 'Jefe', role: 'boss', is_active: true };
@@ -60,7 +60,7 @@ const setup = ({ online, result, localResult }) => {
     refreshIcons: () => undefined, icon: () => '', toast: () => undefined,
     reportNetworkStatus: (value) => calls.push({ network: value }),
     synchronizeAfterReconnect: () => Promise.resolve(true),
-    window: { setTimeout: (callback) => { callback(); return 1; } },
+    window: { clearTimeout() {}, setTimeout: (callback, delay) => { if (delay !== 8000) callback(); return 1; } },
     location: { reload: () => calls.push({ reload: true }) },
     console
   });
@@ -75,6 +75,8 @@ test('un login online valido prepara el acceso local', async () => {
   await fixture.form.submit({ preventDefault() {} });
   await pending;
   assert.equal(fixture.state.authToken, 'online-token');
+  fixture.context.loginFlow.startPendingOfflineEnrollment();
+  await new Promise(setImmediate);
   assert.equal(fixture.calls.find((call) => call.action === 'enroll')?.pin, '1234');
   assert.equal(fixture.state.offlineLoginPending, false);
 });

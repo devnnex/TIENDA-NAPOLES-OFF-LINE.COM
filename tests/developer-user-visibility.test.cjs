@@ -161,7 +161,7 @@ function developerLoginHarness(online, localStatus = 'ok', acceptedOnline = true
     dbQuiet: async result => (await result).data,
     $: selector => selector === '#loginForm' ? form : { textContent: '', hidden: false },
     $$: () => [], setLoading() {}, applyCurrentUser() {}, refreshIcons() {}, toast() {}, icon: () => '', reportNetworkStatus() {},
-    synchronizeAfterReconnect: async () => true, window: { setTimeout: callback => { callback(); return 1; } }, location: { reload() {} }
+    synchronizeAfterReconnect: async () => true, window: { clearTimeout() {}, setTimeout: (callback, delay) => { if (delay !== 8000) callback(); return 1; } }, location: { reload() {} }
   });
   vm.runInContext(section('  const ADMIN_USER_CACHE_KEY =', '  const sortUsers =') + ';globalThis.login = {waitForAdminLogin, refreshOfflineLogin};', context);
   return { state, context, form, calls, shared };

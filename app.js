@@ -1653,7 +1653,7 @@ const App = (() => {
   const startOfflineSyncPulse = () => {
     window.clearInterval(state.offlineSyncTimer);
     const pulse = async () => {
-      if (state.loginStorageResetting || state.offlineSyncPulseBusy) return;
+      if (state.loginStorageResetting || state.adminStartupPending || state.offlineSyncPulseBusy) return;
       state.offlineSyncPulseBusy = true;
       try {
         if (state.page === "admin" && state.offlineLoginPending) {
@@ -3633,7 +3633,7 @@ const App = (() => {
 
   let reconnectSyncPromise = null;
   const synchronizeAfterReconnect = (reason = "reconnect") => {
-    if (state.loginStorageResetting) return Promise.resolve(false);
+    if (state.loginStorageResetting || state.adminStartupPending) return Promise.resolve(false);
     if (reconnectSyncPromise) return reconnectSyncPromise;
     reconnectSyncPromise = (async () => {
       if (state.page === "admin" && state.offlineLoginPending && !await refreshOfflineLogin()) return false;
@@ -14462,10 +14462,30 @@ const App = (() => {
 
   const ADMIN_USER_CACHE_KEY = "la_licorera_17_admin_user_v1";
 
+  // Authentication has one request per attempt, a finite wait and no automatic retry.
+  const adminLoginRpc = async (name, payload) => {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer;
+    try {
+      let query = state.sb.rpc(name, payload);
+      if (controller && typeof query?.abortSignal === "function") query = query.abortSignal(controller.signal);
+      return await Promise.race([query, new Promise(resolve => {
+        timer = window.setTimeout(() => {
+          controller?.abort();
+          resolve({ data: null, error: { message: "timeout" } });
+        }, 8000);
+      })]);
+    } finally { window.clearTimeout(timer); }
+  };
+
+  // Yield before optional startup work so the authenticated controls can paint.
+  const yieldAdminLogin = () => new Promise(resolve => window.setTimeout(resolve, 0));
+
   const offlineLoginRequest = async (payload) => {
     const response = await fetch("/__tienda_napoles_login", {
       method: "POST",
       cache: "no-store",
+      signal: typeof AbortSignal !== "undefined" ? AbortSignal.timeout(8000) : undefined,
       headers: { "Content-Type": "application/json", "X-Tienda-Napoles-Login": "1" },
       body: JSON.stringify(payload)
     });
@@ -14480,6 +14500,14 @@ const App = (() => {
     } catch (error) {
       toast("Entraste en línea, pero no se pudo preparar el acceso sin internet en este PC.", "error", "offline-login-enroll-failed");
     }
+  };
+
+  let pendingOfflineEnrollment = null;
+  const startPendingOfflineEnrollment = () => {
+    const pending = pendingOfflineEnrollment;
+    pendingOfflineEnrollment = null;
+    if (!pending || state.authToken !== pending.session.token || String(state.currentUser?.id) !== String(pending.session.user.id)) return;
+    void rememberOnlineLogin(pending.username, pending.pin, pending.session);
   };
 
   const forgetOfflineLogin = async (username) => {
@@ -14543,7 +14571,7 @@ const App = (() => {
       state.sb.setAuthToken(storedToken);
       let user = null;
       try {
-        const validation = await state.sb.rpc("getCurrentUser", { auth_token: storedToken });
+        const validation = await adminLoginRpc("getCurrentUser", { auth_token: storedToken });
         user = validation.data;
       } catch (error) { /* El formulario pedirá el PIN. */ }
       if (user) {
@@ -14583,74 +14611,94 @@ const App = (() => {
         : `${icon("log-in", 18)} Entrar`;
       refreshIcons();
     };
-    const setupStatus = navigator.onLine ? await dbQuiet(state.sb.rpc("getInitialSetupStatus"), null) : null;
-    setInitialSetupMode(Boolean(setupStatus?.needs_initial_admin));
+    let loginInProgress = false;
+    let setupStatus = null;
+    let setupResolved = false;
+    setInitialSetupMode(false);
+    // The normal form listens immediately; discovery must not hold PIN submission.
+    if (navigator.onLine) void dbQuiet(adminLoginRpc("getInitialSetupStatus"), null).then(status => {
+      setupStatus = status;
+      setupResolved = true;
+      if (!loginInProgress && !state.currentUser) setInitialSetupMode(Boolean(status?.needs_initial_admin));
+    });
     return new Promise((resolve) => {
       form?.addEventListener("submit", async (event) => {
         event.preventDefault();
+        if (loginInProgress || state.currentUser) return;
+        loginInProgress = true;
         const button = submitButton || form.querySelector("[type='submit']");
         if (button) button.disabled = true;
         if (errorBox) errorBox.textContent = "";
-        const username = initialSetup ? form.initialUsername.value.trim() : form.username.value.trim();
-        const pin = initialSetup ? form.initialPin.value : form.pin.value;
-        if (initialSetup) {
-          const created = await dbQuiet(state.sb.rpc("bootstrapFirstAdmin", {
-            full_name: form.initialFullName.value.trim(),
-            username,
-            pin
-          }), null);
-          if (!created?.id) {
-            if (errorBox) errorBox.textContent = "No fue posible crear el administrador. Revisa los datos e intenta nuevamente.";
+        try {
+          const username = initialSetup ? form.initialUsername.value.trim() : form.username.value.trim();
+          const pin = initialSetup ? form.initialPin.value : form.pin.value;
+          if (initialSetup) {
+            const created = await dbQuiet(state.sb.rpc("bootstrapFirstAdmin", {
+              full_name: form.initialFullName.value.trim(),
+              username,
+              pin
+            }), null);
+            if (!created?.id) {
+              if (errorBox) errorBox.textContent = "No fue posible crear el administrador. Revisa los datos e intenta nuevamente.";
+              if (button) button.disabled = false;
+              return;
+            }
+            setupStatus = { needs_initial_admin: false };
+            setupResolved = true;
+            setInitialSetupMode(false);
+          }
+          let session = null;
+          let loginError = null;
+          if (navigator.onLine) {
+            try {
+              const result = await adminLoginRpc("login", { username, pin });
+              session = result.data;
+              loginError = result.error;
+            } catch (error) { loginError = error; }
+          }
+          const offlineAttempt = !navigator.onLine || (loginError && /fetch|network|offline|timeout|abort/i.test(String(loginError?.message || loginError)));
+          if (!session && offlineAttempt) {
+            try {
+              const local = await offlineLoginRequest({ action: "verify", username, pin });
+              if (local.status === "ok" && local.token && local.user?.id && local.user.is_active !== false) {
+                session = { token: local.token, user: local.user };
+                state.offlineLoginPending = true;
+                state.offlineLoginPin = pin;
+                state.offlineLoginUsername = username;
+                reportNetworkStatus(false);
+              } else if (errorBox) {
+                errorBox.textContent = ({
+                  missing: "Para entrar sin internet, inicia sesión una vez con conexión en este PC.",
+                  expired: "El acceso sin internet venció. Entra una vez con conexión para renovarlo.",
+                  locked: "Demasiados intentos. Espera cinco minutos y vuelve a intentar.",
+                  invalid: "Usuario o PIN incorrectos."
+                })[local.status] || "No se pudo validar el acceso sin internet.";
+              }
+            } catch (error) {
+              if (errorBox) errorBox.textContent = "No se pudo validar el acceso local en este equipo.";
+            }
+          }
+          if (!session?.token || !session?.user) {
+            if (errorBox && !errorBox.textContent) errorBox.textContent = "Usuario o PIN incorrectos.";
             if (button) button.disabled = false;
             return;
           }
-          setInitialSetupMode(false);
-        }
-        let session = null;
-        let loginError = null;
-        if (navigator.onLine) {
-          try {
-            const result = await state.sb.rpc("login", { username, pin });
-            session = result.data;
-            loginError = result.error;
-          } catch (error) { loginError = error; }
-        }
-        const offlineAttempt = !navigator.onLine || (loginError && /fetch|network|offline|timeout|abort/i.test(String(loginError?.message || loginError)));
-        if (!session && offlineAttempt) {
-          try {
-            const local = await offlineLoginRequest({ action: "verify", username, pin });
-            if (local.status === "ok" && local.token && local.user?.id && local.user.is_active !== false) {
-              session = { token: local.token, user: local.user };
-              state.offlineLoginPending = true;
-              state.offlineLoginPin = pin;
-              state.offlineLoginUsername = username;
-              reportNetworkStatus(false);
-            } else if (errorBox) {
-              errorBox.textContent = ({
-                missing: "Para entrar sin internet, inicia sesión una vez con conexión en este PC.",
-                expired: "El acceso sin internet venció. Entra una vez con conexión para renovarlo.",
-                locked: "Demasiados intentos. Espera cinco minutos y vuelve a intentar.",
-                invalid: "Usuario o PIN incorrectos."
-              })[local.status] || "No se pudo validar el acceso sin internet.";
-            }
-          } catch (error) {
-            if (errorBox) errorBox.textContent = "No se pudo validar el acceso local en este equipo.";
+          state.authToken = session.token;
+          state.currentUser = session.user;
+          state.sb.setAuthToken(session.token);
+          sessionStorage.setItem("la_licorera_17_admin_token", session.token);
+          localStorage.setItem(ADMIN_USER_CACHE_KEY, JSON.stringify(session.user));
+          if (!state.offlineLoginPending) pendingOfflineEnrollment = { username, pin, session };
+          applyCurrentUser();
+          setLoading(true);
+          resolve(true);
+        } finally {
+          loginInProgress = false;
+          if (!state.currentUser) {
+            if (button) button.disabled = false;
+            if (setupResolved) setInitialSetupMode(Boolean(setupStatus?.needs_initial_admin));
           }
         }
-        if (!session?.token || !session?.user) {
-          if (errorBox && !errorBox.textContent) errorBox.textContent = "Usuario o PIN incorrectos.";
-          if (button) button.disabled = false;
-          return;
-        }
-        state.authToken = session.token;
-        state.currentUser = session.user;
-        state.sb.setAuthToken(session.token);
-        sessionStorage.setItem("la_licorera_17_admin_token", session.token);
-        localStorage.setItem(ADMIN_USER_CACHE_KEY, JSON.stringify(session.user));
-        if (!state.offlineLoginPending) await rememberOnlineLogin(username, pin, session);
-        applyCurrentUser();
-        setLoading(true);
-        resolve(true);
       });
     });
   };
@@ -15024,6 +15072,7 @@ const App = (() => {
   const logoutAdmin = async () => {
     window.clearInterval(state.confirmedReportTimer);
     const token = state.authToken;
+    pendingOfflineEnrollment = null;
     state.authToken = "";
     state.currentUser = null;
     state.offlineLoginPending = false;
@@ -15094,6 +15143,7 @@ const App = (() => {
   };
 
   const initAdmin = async () => {
+    state.adminStartupPending = true;
     setLoading(true);
     const launchUrl = new URL(location.href);
     if (launchUrl.searchParams.has("forceLogin")) {
@@ -15103,12 +15153,14 @@ const App = (() => {
     }
     const pendingScan = new URLSearchParams(location.search).get("scan") || "";
     await waitForAdminLogin();
+    if (!navigator.serviceWorker?.controller && await registerPwa()) await waitForPwaController();
     await resetOfflineBrowserOnLogin();
+    await hydrateDurableLocalState();
     const bootstrapReady = loadBootstrap();
     const cachedPins = readLocalJson(USER_CREDENTIALS_CACHE_KEY, {});
     state.userCredentialPins = cachedPins && typeof cachedPins === "object" && !Array.isArray(cachedPins) ? cachedPins : {};
     loadInventoryStore();
-    void loadUsers().then(renderUsers);
+    state.adminStartupPending = false;
     state.soundEnabled = localStorage.getItem("waiter_alarm_enabled") !== "0";
     if (state.soundEnabled) localStorage.setItem("waiter_alarm_enabled", "1");
     const initialSection = pendingScan ? "service" : (location.hash.replace("#", "") || "dashboard");
@@ -15124,6 +15176,9 @@ const App = (() => {
     startAdminPolling();
     startAlarmLoop();
     setLoading(false);
+    await yieldAdminLogin();
+    void loadUsers().then(renderUsers);
+    startPendingOfflineEnrollment();
     await bootstrapReady;
     void ensurePresetCategories();
     renderAdminShell();
@@ -15149,7 +15204,7 @@ const App = (() => {
   };
 
   const resumeRealtimeReception = () => {
-    if (document.hidden) return;
+    if (document.hidden || state.adminStartupPending) return;
     void flushPeerRefreshes();
     if (state.page === "client" && state.currentTable) {
       subscribeClient();
@@ -15185,8 +15240,8 @@ const App = (() => {
       }
     }
     const pwaReady = registerPwa();
-    await hydrateDurableLocalState();
-    if (!navigator.serviceWorker?.controller && await pwaReady) await waitForPwaController();
+    if (state.page !== "admin") await hydrateDurableLocalState();
+    if (state.page !== "admin" && !navigator.serviceWorker?.controller && await pwaReady) await waitForPwaController();
     reportNetworkStatus();
     navigator.serviceWorker?.ready.then(startOfflineSyncPulse).catch(() => undefined);
     window.addEventListener("online", () => {

@@ -79,6 +79,8 @@ test('Preparar categorias no retrasa la interfaz ni devuelve al usuario a otra s
     localStorage: { getItem: () => '0', setItem() {} },
     readLocalJson: () => ({}), USER_CREDENTIALS_CACHE_KEY: 'pins',
     window: { addEventListener() {} }, history: { replaceState() {} },
+    hydrateDurableLocalState: async () => {}, yieldAdminLogin: async () => {},
+    startPendingOfflineEnrollment() {}, navigator: { serviceWorker: { controller: {} } },
     setLoading() {}, waitForAdminLogin: async () => calls.push('validated'),
     resetOfflineBrowserOnLogin: async () => calls.push('reset'),
     loadBootstrap: () => { calls.push('cache'); return Promise.resolve(true); },

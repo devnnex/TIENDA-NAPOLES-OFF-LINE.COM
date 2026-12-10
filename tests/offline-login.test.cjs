@@ -12,7 +12,8 @@ const source = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
 const worker = fs.readFileSync(path.join(root, 'service-worker.js'), 'utf8');
 
 test('el login offline solo se habilita tras una entrada online y renueva el token antes de sincronizar', () => {
-  assert.match(source, /await rememberOnlineLogin\(username, pin, session\)/);
+  assert.match(source, /pendingOfflineEnrollment = \{ username, pin, session \}/);
+  assert.match(source, /rememberOnlineLogin\(pending.username, pending.pin, pending.session\)/);
   assert.match(source, /action: "verify", username, pin/);
   assert.match(source, /offlineLoginPending && !await refreshOfflineLogin\(\)/);
   assert.match(worker, /url\.pathname\.endsWith\("\/rpc\/login"\)[\s\S]*?event\.respondWith\(fetch\(request\)\)/);

@@ -20,7 +20,7 @@ jobs:
         with:
           node-version: '22'
       - name: Comprobar limites, indices y reutilizacion durante jornadas largas
-        run: node --test tests/navigation-performance.test.cjs tests/long-session-reports.test.cjs tests/long-shift-sync-performance.test.cjs tests/offline-confirmation-cleanup-performance.test.cjs tests/offline-sync-pulse-performance.test.cjs tests/log-ingestion-budget.test.cjs tests/supabase-read-budget.test.cjs tests/barcode-catalog.test.cjs tests/drawer-signal-speed.test.cjs tests/payment-cash-drawer.test.cjs tests/checkout-priority.test.cjs
+        run: node --test tests/navigation-performance.test.cjs tests/long-session-reports.test.cjs tests/long-shift-sync-performance.test.cjs tests/offline-confirmation-cleanup-performance.test.cjs tests/offline-sync-pulse-performance.test.cjs tests/log-ingestion-budget.test.cjs tests/supabase-read-budget.test.cjs tests/barcode-catalog.test.cjs tests/drawer-signal-speed.test.cjs tests/payment-cash-drawer.test.cjs tests/checkout-priority.test.cjs tests/qr-public-url.test.cjs
       - name: Preparar navegador de prueba
         run: |
           npm install --prefix "$RUNNER_TEMP/pos-performance" --no-save --no-audit --no-fund playwright-core@1.65.1
@@ -29,4 +29,4 @@ jobs:
       - name: Seleccionar Chromium
         run: node -e "require('fs').appendFileSync(process.env.GITHUB_ENV, 'CHROME_PATH=' + require('playwright-core').chromium.executablePath() + '\n')"
       - name: Verificar navegacion, compras y lectura rapida de codigos con carga
-        run: node --test --test-concurrency=1 --test-timeout=120000 tests/navigation-load-browser.test.cjs tests/long-session-purchases-browser.test.cjs tests/individual-barcode-browser.test.cjs tests/inventory-render-reuse-browser.test.cjs tests/simultaneous-ui-browser.test.cjs tests/checkout-priority-browser.test.cjs
+        run: node --test --test-concurrency=1 --test-timeout=120000 tests/navigation-load-browser.test.cjs tests/long-session-purchases-browser.test.cjs tests/individual-barcode-browser.test.cjs tests/inventory-render-reuse-browser.test.cjs tests/simultaneous-ui-browser.test.cjs tests/checkout-priority-browser.test.cjs tests/qr-public-url-browser.test.cjs

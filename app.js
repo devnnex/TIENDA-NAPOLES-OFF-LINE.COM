@@ -1020,7 +1020,7 @@ const App = (() => {
   const tableCode = (table) => table?.qr_code || `mesa-${table?.table_number || ""}`;
 
   const clientUrlForCode = (code) => {
-    const url = new URL("index.html", window.FRONTEND_URL || location.href);
+    const url = new URL("index.html", "https://devnnex.github.io/TIENDA-NAPOLES-BCA.COM/");
     url.search = "";
     url.searchParams.set("mesa", code);
     url.searchParams.set("page", "client");

@@ -1,5 +1,17 @@
 # Instalador de Tienda Napoles Offline
 
+## Version 1.0.53 - 10 de diciembre de 2026
+
+Los QR de mesas, sus enlaces copiados, vistas previas y PDF apuntan siempre al
+cliente publico https://devnnex.github.io/TIENDA-NAPOLES-BCA.COM/index.html,
+tambien al generarlos desde la instalacion local. Conserva el codigo existente
+de cada mesa y los parametros mesa y page=client. Los QR impresos con una
+direccion local deben volver a descargarse e imprimirse; no hay que regenerar
+el codigo ni modificar datos en Supabase. No cambia cobros ni apertura de caja.
+
+Usa cache v95. El push de AppVersion publica 1.0.53 desde este commit y la
+landing obtiene el nuevo instalador mediante releases/latest.
+
 ## Version 1.0.52 - 9 de diciembre de 2026
 
 Prioriza el pulso local de caja despues de validar el pago y antes de leer el

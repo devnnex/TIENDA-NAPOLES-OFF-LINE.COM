@@ -2644,6 +2644,45 @@ const App = (() => {
     .sort((left, right) => left.score - right.score || String(left.item.name).localeCompare(String(right.item.name), "es"))
     .map((entry) => entry.item);
 
+  // The consumption picker reuses only normalized text; availability, price and
+  // stock are read live. Weak keys release products removed from the catalog.
+  const consumptionSearchFields = new WeakMap();
+  const consumptionSearchCollator = new Intl.Collator("es");
+  const matchingConsumptionProducts = (rawQuery = "") => {
+    const query = normalizeText(rawQuery).replace(/\s+/g, "");
+    const ranked = [];
+    for (const item of state.items) {
+      if (item.is_available === false) continue;
+      if (!query) {
+        const score = Number(item.sort_order || 0);
+        if (Number.isFinite(score)) ranked.push({ item, score });
+        continue;
+      }
+      const rawCode = state.inventoryMeta[item.id]?.code;
+      let fields = consumptionSearchFields.get(item);
+      if (!fields || fields.name !== item.name || fields.rawCode !== rawCode) {
+        const name = normalizeText(item.name || "");
+        const acronym = productAcronym(item.name);
+        fields = { name: item.name, rawCode, compactName: name.replace(/\s+/g, ""), words: name.split(" ").filter(Boolean),
+          code: normalizeText(String(rawCode || acronym).toUpperCase()).replace(/\s+/g, ""),
+          acronym: normalizeText(acronym).replace(/\s+/g, "") };
+        consumptionSearchFields.set(item, fields);
+      }
+      const { code, acronym, compactName, words } = fields;
+      let score = Number.POSITIVE_INFINITY;
+      if (query === code || query === acronym) score = 0;
+      else if (compactName === query) score = 1;
+      else if (code.startsWith(query) || acronym.startsWith(query)) score = 5;
+      else if (words.some(word => word.startsWith(query))) score = 10;
+      else if (compactName.startsWith(query)) score = 15;
+      else if (compactName.includes(query) || code.includes(query)) score = 25;
+      else if (query.split("").every((letter, index) => acronym[index] === letter)) score = 30;
+      if (Number.isFinite(score)) ranked.push({ item, score });
+    }
+    ranked.sort((left, right) => left.score - right.score || consumptionSearchCollator.compare(String(left.item.name), String(right.item.name)));
+    return ranked.slice(0, 30).map(entry => entry.item);
+  };
+
   const paymentMethodLabel = (method) => ({
     cash: "Efectivo",
     transfer: "Transferencia",
@@ -7732,7 +7771,7 @@ const App = (() => {
     const combobox = $("#consumptionProductCombobox");
     const hint = $("#consumptionProductHint");
     if (!options || !combobox) return;
-    const products = matchingProducts(searchValue).slice(0, 30);
+    const products = matchingConsumptionProducts(searchValue);
     const previousId = combobox.dataset.activeProduct || "";
     const signature = JSON.stringify([searchValue, products.map(item => [item.id,item.name,item.price,inventoryFor(item)])]);
     if (combobox.dataset.renderSignature === signature) return;
@@ -7762,7 +7801,7 @@ const App = (() => {
     $("#consumptionProductSearch")?.removeAttribute("aria-activedescendant");
     if (restored >= 0) setConsumptionProductActiveIndex(restored);
     else if (available.length === 1) setConsumptionProductActiveIndex(0);
-    refreshIcons();
+    refreshIcons(options);
   };
 
   const showConsumptionProductOptions = () => {
@@ -12012,21 +12051,45 @@ const App = (() => {
     count.textContent = `${drafts.length} ${drafts.length === 1 ? "producto" : "productos"}`;
     total.textContent = money(drafts.reduce((sum, draft) => sum + draft.quantity * draft.unitPrice, 0));
     if (priceWarning) priceWarning.hidden = !hasEditedPrice;
-    lines.innerHTML = drafts.map((draft, index) => `<div class="${state.individualProductFlashes?.get(draft) > Date.now() ? "consumption-just-added" : ""}"><span class="consumption-draft-product" data-edit-consumption-product="${index}" title="Doble clic para cambiar este producto"><strong>${escapeHTML(draft.itemName)}</strong><small>${draft.quantity} × ${money(draft.unitPrice)}</small></span><strong${canEditPrice ? ` class="consumption-draft-price" data-edit-consumption-draft="${index}" title="Doble clic para editar el precio unitario"` : ""}>${money(draft.quantity * draft.unitPrice)}</strong><button class="icon-btn danger" type="button" data-remove-consumption-draft="${index}" aria-label="Quitar ${escapeHTML(draft.itemName)}">${icon("x", 15)}</button></div>`).join("");
+    const previousRows = lines.consumptionRows || [];
+    const nextRows = [];
+    const now = Date.now();
+    for (let index = 0; index < drafts.length; index++) {
+      const draft = drafts[index];
+      const flashing = state.individualProductFlashes?.get(draft) > now;
+      const signature = JSON.stringify([draft.itemName, draft.quantity, draft.unitPrice, canEditPrice, state.consumptionDraftEditIndex === index]);
+      let row = previousRows[index];
+      if (!row || row.signature !== signature) {
+        const host = document.createElement("div");
+        host.innerHTML = `<div class="${state.individualProductFlashes?.get(draft) > Date.now() ? "consumption-just-added" : ""}"><span class="consumption-draft-product" data-edit-consumption-product="${index}" title="Doble clic para cambiar este producto"><strong>${escapeHTML(draft.itemName)}</strong><small>${draft.quantity} × ${money(draft.unitPrice)}</small></span><strong${canEditPrice ? ` class="consumption-draft-price" data-edit-consumption-draft="${index}" title="Doble clic para editar el precio unitario"` : ""}>${money(draft.quantity * draft.unitPrice)}</strong><button class="icon-btn danger" type="button" data-remove-consumption-draft="${index}" aria-label="Quitar ${escapeHTML(draft.itemName)}">${icon("x", 15)}</button></div>`;
+        const node = host.firstElementChild;
+        if (row) row.node.replaceWith(node);
+        else lines.append(node);
+        row = { node, signature };
+        refreshIcons(node);
+      }
+      row.node.classList.toggle("consumption-just-added", Boolean(flashing));
+      nextRows.push(row);
+    }
+    for (let index = drafts.length; index < previousRows.length; index++) previousRows[index].node.remove();
+    lines.consumptionRows = nextRows;
     const form = $("#consumptionForm");
     if (form) form.quantity.required = drafts.length === 0;
     updateConsumptionDraftAction();
     if (typeof saveWalkInConsumptionDraft === "function") saveWalkInConsumptionDraft();
-    refreshIcons();
+    refreshIcons(box);
   };
 
   const updateConsumptionDraftAction = () => {
     const queue = $("#consumptionQueueButton");
     if (!queue) return;
-    queue.innerHTML = state.consumptionDraftEditIndex >= 0
+    const editing = state.consumptionDraftEditIndex >= 0;
+    if (queue.consumptionEditing === editing) return;
+    queue.consumptionEditing = editing;
+    queue.innerHTML = editing
       ? `${icon("save", 16)} Guardar cambio`
       : `${icon("list-plus", 16)} Añadir a selección`;
-    refreshIcons();
+    refreshIcons(queue);
   };
 
   const editConsumptionDraftProduct = (index) => {
@@ -12065,12 +12128,19 @@ const App = (() => {
     input.autocomplete = "off";
     input.setAttribute("aria-label", `Precio unitario de ${draft.itemName}`);
     input.value = formattedCurrencyInput(draft.unitPrice);
+    const restorePriceRow = () => {
+      // Finishing/cancelling may leave the amount unchanged, but the temporary
+      // input must still be replaced with the stored price and a fresh editor.
+      const row = $("#consumptionSelectionLines")?.consumptionRows?.[index];
+      if (row) row.signature = "";
+      renderConsumptionSelection();
+    };
     let saved = false;
     const save = () => {
       if (saved) return;
       saved = true;
       draft.unitPrice = currencyInputNumber(input);
-      renderConsumptionSelection();
+      restorePriceRow();
     };
     input.addEventListener("input", () => {
       input.value = formattedCurrencyInput(input.value, { allowEmpty: true });
@@ -12084,7 +12154,7 @@ const App = (() => {
       if (event.key === "Escape") {
         event.preventDefault();
         saved = true;
-        renderConsumptionSelection();
+        restorePriceRow();
       }
     });
     input.addEventListener("blur", save, { once: true });

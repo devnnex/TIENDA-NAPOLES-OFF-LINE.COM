@@ -1,5 +1,23 @@
 # Instalador de Tienda Napoles Offline
 
+## Version 1.0.55 - 10 de diciembre de 2026
+
+Optimiza solo la seleccion de productos y el ingreso de consumos de mesas y
+ventas individuales. Reutiliza los textos normalizados del catalogo, conserva
+el orden de busqueda y lee disponibilidad, precio y stock actuales. Los cambios
+de nombre o codigo invalidan el indice del producto, incluidos cambios locales.
+Las filas de la seleccion se actualizan sin reconstruir las que no cambiaron;
+agregar un producto conserva el foco. Los iconos se procesan en el area editada.
+
+Conserva persistencia inmediata de borradores, cantidades, edicion de precios,
+permisos, validacion de stock y reglas del cobro. No cambia el login, los QR,
+la caja, SQL, Apps Script ni la configuracion o ventanas de sondeo de Supabase.
+Las pruebas reproducen 5000 productos, seleccion de 300 lineas, 50 ingresos
+consecutivos por flujo y recuperacion de borradores sin cambiar sus totales.
+
+Usa cache v97. El push de AppVersion publica 1.0.55 desde este commit;
+la landing lo obtiene mediante releases/latest.
+
 ## Version 1.0.54 - 10 de diciembre de 2026
 
 El formulario de acceso escucha sin esperar a la consulta del primer administrador

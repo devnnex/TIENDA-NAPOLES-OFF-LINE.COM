@@ -1,5 +1,12 @@
 # Instalador de Tienda Napoles Offline
 
+## Version 1.0.56 - 10 de diciembre de 2026
+
+Retira exclusivamente el aviso visual de mantenimiento de limpieza al entrar.
+Conserva su resultado real y el diagnostico tecnico en consola, los respaldos,
+la recuperacion, los datos pendientes y la sesion. No cambia operaciones ni
+validaciones. Usa cache v98; la landing obtiene 1.0.56 por releases/latest.
+
 ## Version 1.0.55 - 10 de diciembre de 2026
 
 Optimiza solo la seleccion de productos y el ingreso de consumos de mesas y

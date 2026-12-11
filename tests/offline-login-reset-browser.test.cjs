@@ -163,7 +163,7 @@ test('Otra ventana aplaza la limpieza sin aviso, sin copiar ni borrar datos y si
  }finally{await session.close();}
 });
 
-test('Un fallo real de respaldo conserva el aviso y los datos pendientes',async()=>{
+test('El mantenimiento de acceso fallido conserva los datos y la sesion sin mostrar un aviso al usuario',async()=>{
  const session=await launch();try{
   const {context,page}=await boot(session);
   await page.route('**/__tienda_napoles_browser_reset',route=>route.fulfill({status:503,body:'backup failed'}));
@@ -172,10 +172,12 @@ test('Un fallo real de respaldo conserva el aviso y los datos pendientes',async(
   const result=await page.evaluate(async()=>{
    Object.assign(resetApi.state,{page:'admin',authToken:'current-login',currentUser:{id:'cashier',role:'boss'}});
    const ok=await resetApi.resetOfflineBrowserOnLogin();
-   return {ok,notice:document.querySelector('.system-modal.error')?.textContent,inventory:localStorage.getItem('inventory'),resetting:resetApi.state.loginStorageResetting};
+   return {ok,notice:document.querySelector('.system-modal.error')?.textContent,inventory:localStorage.getItem('inventory'),resetting:resetApi.state.loginStorageResetting,
+    drafts:localStorage.getItem('tienda_napoles_walk_in_drafts_v1'),token:sessionStorage.getItem('la_licorera_17_admin_token'),user:resetApi.state.currentUser.id};
   });
-  assert.equal(result.ok,false);assert.match(result.notice,/Los datos se conservaron/);
+  assert.equal(result.ok,false);assert.equal(result.notice,undefined);
   assert.equal(result.inventory,'{"stock":7}');assert.equal(result.resetting,false);
+  assert.match(result.drafts,/pending-sale/);assert.equal(result.token,'current-login');assert.equal(result.user,'cashier');
   await context.close();
  }finally{await session.close();}
 });

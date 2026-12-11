@@ -15201,9 +15201,6 @@ const App = (() => {
       // Authentication lives in memory during the reset; keep the current user.
       sessionStorage.setItem("la_licorera_17_admin_token", state.authToken);
       localStorage.setItem(ADMIN_USER_CACHE_KEY, JSON.stringify(state.currentUser));
-      if (!result.ok && !result.deferred) toast(
-        "No se completó la limpieza del navegador. Los datos se conservaron; reinicia el servidor local y vuelve a entrar.",
-        "error", "login-storage-reset");
       console.info("[LOGIN STORAGE]", result);
       return result.ok;
     } finally {

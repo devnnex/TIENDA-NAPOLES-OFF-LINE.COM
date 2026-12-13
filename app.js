@@ -1333,9 +1333,14 @@ const App = (() => {
   });
   const loadBootstrap = async () => {
     if (bootstrapPromise) return bootstrapPromise;
-    await hydrateDurableKey(bootstrapCacheKey());
+    const readScope = state.authToken || "";
+    const cacheKey = bootstrapCacheKey();
+    const cacheBaseline = state.page === "admin" ? JSON.parse(JSON.stringify({business:state.business,tables:state.tables,categories:state.categories,items:state.items})) : null;
+    await hydrateDurableKey(cacheKey);
+    if ((state.authToken || "") !== readScope) return false;
     const applyBootstrap = (data) => {
-      if (!data) return false;
+      if (!data?.business || !Array.isArray(data.tables) || !Array.isArray(data.categories) || !Array.isArray(data.items)) return false;
+      if (cacheBaseline) data = mergePendingCoreData(data, {blockingRecords:[]}, cacheBaseline);
       state.business = data.business || {
         business_name: "Tu restaurante",
         subtitle: "Servicio a la mesa rapido y claro",
@@ -1350,17 +1355,20 @@ const App = (() => {
     };
     let hasCachedBootstrap = false;
     try {
-      hasCachedBootstrap = applyBootstrap(readLocalJson(bootstrapCacheKey(), null));
+      if (!state.coreDirectReadSucceeded && !state.syncFresh.core) hasCachedBootstrap = applyBootstrap(readLocalJson(cacheKey, null));
     } catch (error) {
       hasCachedBootstrap = false;
     }
     bootstrapPromise = (async () => {
+      // El arranque administrativo usa la misma lectura protegida que la sincronizacion.
+      if (state.page === "admin") return refreshCoreNow();
       const params = new URLSearchParams(location.search);
       const accessCode = params.get("mesa") || params.get("table") || params.get("t") || params.get("qr") || "";
       const data = await dbQuiet(state.sb.rpc("getBootstrapData", {
         auth_token: state.authToken || "",
         table_access_code: accessCode
       }), null);
+      if ((state.authToken || "") !== readScope) return false;
       if (data && !state.syncFresh.core && !state.coreDirectReadSucceeded) {
         applyBootstrap(data);
         persistBootstrapCache();
@@ -5581,7 +5589,7 @@ const App = (() => {
   };
 
   const mergePendingAdminRows = (remote, cached, scope) => {
-    if (!scope.safe) return remote;
+    if (!scope.safe) return null;
     const sessions = new Map((remote.sessions || []).filter((row) => !scope.closedIds.has(row.id)).map((row) => [row.id,row]));
     const relevant = (entry,id,local) => entry.entity === 'table_sessions' ? entry.recordIds?.includes(id)
       : entry.sessionIds?.includes(id) || (entry.entity === 'session_items' && (local.session_items || []).some((item) => entry.recordIds?.includes(item.id)));
@@ -5677,19 +5685,32 @@ const App = (() => {
     (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0) || String(a.id).localeCompare(String(b.id));
 
   const loadAdminData = async () => {
+    const readScope = state.authToken || "";
     let cachedSnapshot = readOfflineAdminSnapshot();
+    const retainCachedSnapshot = () => {
+      if (cachedSnapshot && !state.sessions.length && !state.requests.length) {
+        const completed = rememberCompletedAdminRequests();
+        state.requests = mergeOptimisticRequests((cachedSnapshot.requests || []).filter((request) => request.status !== "pending" || !completed.has(request.id)));
+        state.sessions = mergeOptimisticSessions(cachedSnapshot.sessions || []);
+        return Boolean(state.requests.length || state.sessions.length);
+      }
+      return false;
+    };
     const queueBeforeRead = await getOfflineSyncStatus();
     let pendingScope = pendingAdminReadScope(cachedSnapshot, queueBeforeRead);
-    await setScopedAdminRead(true);
+    if ((state.authToken || "") !== readScope) return false;
     (cachedSnapshot?.removedSessions || []).forEach((entry) => {
       if (entry?.id && Date.now() < Number(entry.retainUntil || 0) && !state.optimisticSessionStates.has(entry.id)) {
         state.optimisticSessionStates.set(entry.id, { mode: "remove", session: null, retainUntil: entry.retainUntil });
       }
     });
+    if (!pendingScope.safe) { state.syncFresh.operational = false; return retainCachedSnapshot(); }
+    await setScopedAdminRead(true);
+    if ((state.authToken || "") !== readScope) return false;
     const readStartedAt = Date.now();
-    const readScope = state.authToken || "";
     state.readBudget?.touch("admin-snapshot",readScope);
-    const remoteSnapshot = await readRealtimeData(state.sb.rpc("getAdminSnapshot", { auth_token: state.authToken }));
+    const remoteSnapshot = await readRealtimeData(state.sb.rpc("getAdminSnapshot", { auth_token: readScope }));
+    if ((state.authToken || "") !== readScope) return false;
     state.readBudget?.settled("admin-snapshot",Boolean(remoteSnapshot && Array.isArray(remoteSnapshot.requests) && Array.isArray(remoteSnapshot.sessions)),readScope);
     if (remoteSnapshot && (!Array.isArray(remoteSnapshot.requests) || !Array.isArray(remoteSnapshot.sessions))) return false;
     if (remoteSnapshot) {
@@ -5698,6 +5719,12 @@ const App = (() => {
       pendingScope = pendingAdminReadScope(cachedSnapshot, {blockingRecords:
         Array.isArray(queueBeforeRead.blockingRecords) && Array.isArray(queueAfterRead.blockingRecords)
           ? [...queueBeforeRead.blockingRecords,...queueAfterRead.blockingRecords] : null});
+      if ((state.authToken || "") !== readScope) return false;
+      if (!pendingScope.safe) {
+        state.syncFresh.operational = false;
+        state.readBudget?.settled("admin-snapshot",false,readScope);
+        return retainCachedSnapshot();
+      }
     }
     const snapshot = remoteSnapshot ? mergePendingAdminRows(remoteSnapshot, cachedSnapshot, pendingScope) : null;
     if (snapshot?.pos_features) { state.posFeatures = snapshot.pos_features; if (!state.drawerReceiverTimer) startDrawerReceiver(); }
@@ -5705,12 +5732,7 @@ const App = (() => {
     if (!snapshot) {
       state.syncFresh.operational = false;
       // Una RPC fallida y un GET vacío por RLS no prueban que se borraron las cuentas.
-      if (cachedSnapshot && !state.sessions.length && !state.requests.length) {
-        const completed = rememberCompletedAdminRequests();
-        state.requests = mergeOptimisticRequests((cachedSnapshot.requests || []).filter((request) => request.status !== "pending" || !completed.has(request.id)));
-        state.sessions = mergeOptimisticSessions(cachedSnapshot.sessions || []);
-      }
-      return false;
+      return retainCachedSnapshot();
     }
     state.syncFresh.operational = !pendingScope.sessionIds.size && !pendingScope.requestIds.size;
     if (!Array.isArray(snapshot.requests) || !Array.isArray(snapshot.sessions)) return false;
@@ -5722,6 +5744,7 @@ const App = (() => {
     const missingIds = [...knownPending.keys()].filter((id) => !pendingScope.requestIds.has(id) && (!incoming.has(id) || !livePending.has(id)));
     for (let offset = 0; offset < missingIds.length; offset += 100) {
       const confirmed = await readRealtimeData(state.sb.from("service_requests").select("*").in("id", missingIds.slice(offset, offset + 100)));
+      if ((state.authToken || "") !== readScope) return false;
       if (Array.isArray(confirmed)) confirmed.forEach((request) => incoming.set(request.id, request));
     }
     // Al recargar, la caché sola no prueba que una solicitud siga pendiente.
@@ -5825,12 +5848,20 @@ const App = (() => {
       state.readBudget?.touch("core",readScope);
       const baseline = JSON.parse(JSON.stringify({business:state.business,tables:state.tables,categories:state.categories,items:state.items}));
       const queue = typeof getOfflineSyncStatus === 'function' ? await getOfflineSyncStatus() : {blockingRecords:[]};
+      if ((state.authToken || "") !== readScope) return false;
+      if (!Array.isArray(queue.blockingRecords)) {
+        state.syncFresh.core = false;
+        state.readBudget?.settled("core",false,readScope);
+        return false;
+      }
       if (typeof setScopedCoreRead === 'function') await setScopedCoreRead(Array.isArray(queue.blockingRecords));
+      if ((state.authToken || "") !== readScope) return false;
       const params = new URLSearchParams(location.search);
       const data = await dbQuiet(state.sb.rpc('getBootstrapData',{
-        auth_token:state.authToken || '',
+        auth_token:readScope,
         table_access_code:state.currentTable ? tableCode(state.currentTable) : params.get('mesa') || params.get('table') || params.get('t') || params.get('qr') || ''
       }),null);
+      if ((state.authToken || "") !== readScope) return false;
       const businessLoaded = Boolean(data?.business);
       state.readBudget?.settled("core",Boolean(data?.business && Array.isArray(data?.tables) && Array.isArray(data?.categories) && Array.isArray(data?.items)),readScope);
       const coreLoaded = Array.isArray(data?.tables) && Array.isArray(data?.categories) && Array.isArray(data?.items);
@@ -5838,6 +5869,12 @@ const App = (() => {
       let coreChanged = false;
       if (businessLoaded && coreLoaded) {
         const currentQueue = typeof getOfflineSyncStatus === 'function' ? await getOfflineSyncStatus() : {blockingRecords:[]};
+        if ((state.authToken || "") !== readScope) return false;
+        if (!Array.isArray(currentQueue.blockingRecords)) {
+          state.syncFresh.core = false;
+          state.readBudget?.settled("core",false,readScope);
+          return false;
+        }
         const fresh = mergePendingCoreData(data,{blockingRecords:[...(queue.blockingRecords || []),...(currentQueue.blockingRecords || [])]},baseline);
         coreChanged = JSON.stringify([state.business,state.tables,state.categories,state.items])
           !== JSON.stringify([fresh.business,fresh.tables,fresh.categories,fresh.items]);
@@ -15209,6 +15246,50 @@ const App = (() => {
     }
   };
 
+  const handleOfflineSyncMessage = (event) => {
+    // Conserva incluso los remapeos de sesiones hasta recuperar y preparar el estado local.
+    if (state.page === "admin" && (state.adminStartupPending || state.loginStorageResetting)) {
+      (state.deferredOfflineSyncMessages ||= []).push(event.data);
+      return;
+    }
+    if (event.data?.type === "OFFLINE_MUTATION_CONFIRMED") {
+      const entity = event.data.entity || "";
+      notifyAdminPeers({
+        core: ["business_settings", "restaurant_tables", "menu_categories", "menu_items", "rpc:save_table_zones"].includes(entity),
+        operational: ["table_sessions", "session_items", "service_requests", "rpc:record_session_payment", "rpc:replay_table_session_change",
+          "rpc:acknowledge_service_requests", "rpc:resolve_bill", "rpc:create_service_request", "rpc:create_service_requests_batch"].includes(entity),
+        users: ["app_users", "rpc:save_user", "rpc:delete_user"].includes(entity)
+      });
+      return;
+    }
+    if (event.data?.type === "OFFLINE_SESSION_REMAPPED") {
+      applyOfflineSessionRemap(event.data);
+      return;
+    }
+    if (event.data?.type === "OFFLINE_SYNC_ISSUE") {
+      console.warn("[SYNC] operacion pendiente de revision", event.data);
+      void (async () => {
+        await refreshCoreNow();
+        if (state.page === "admin") await refreshAdminNow();
+      })();
+      return;
+    }
+    if (event.data?.type !== "OFFLINE_QUEUE_FLUSHED") return;
+    notifyAdminPeers({ core:true, operational:true, users:true });
+    if (state.page === "admin" && state.currentUser) void flushAppsScriptOutbox();
+    void (async () => {
+      await refreshCoreNow();
+      if (state.page === "admin") {
+        await refreshAdminNow();
+        await flushAppsScriptOutbox();
+        await refreshRemoteStorageNow();
+        if (isBoss()) await loadUsers();
+        showAdminSection(state.activeAdminSection || "dashboard");
+      }
+      if (state.page === "client" && state.currentTable) await hydrateSelectedTable(state.currentTable.id);
+    })();
+  };
+
   const initAdmin = async () => {
     state.adminStartupPending = true;
     setLoading(true);
@@ -15219,10 +15300,12 @@ const App = (() => {
       history.replaceState(null, "", `${launchUrl.pathname}${launchUrl.search}${launchUrl.hash}`);
     }
     const pendingScan = new URLSearchParams(location.search).get("scan") || "";
+    const durableReady = hydrateDurableLocalState();
+    void durableReady.catch(() => undefined);
     await waitForAdminLogin();
+    await durableReady;
     if (!navigator.serviceWorker?.controller && await registerPwa()) await waitForPwaController();
     await resetOfflineBrowserOnLogin();
-    await hydrateDurableLocalState();
     const bootstrapReady = loadBootstrap();
     const cachedPins = readLocalJson(USER_CREDENTIALS_CACHE_KEY, {});
     state.userCredentialPins = cachedPins && typeof cachedPins === "object" && !Array.isArray(cachedPins) ? cachedPins : {};
@@ -15243,6 +15326,7 @@ const App = (() => {
     startAdminPolling();
     startAlarmLoop();
     setLoading(false);
+    for (const data of (state.deferredOfflineSyncMessages || []).splice(0)) handleOfflineSyncMessage({ data });
     await yieldAdminLogin();
     void loadUsers().then(renderUsers);
     startPendingOfflineEnrollment();
@@ -15295,6 +15379,7 @@ const App = (() => {
       input.blur();
     }, { capture: true, passive: false });
     state.page = document.body.dataset.page || "";
+    state.adminStartupPending = state.page === "admin";
     if (state.page === "admin" && window.OfflineLoginReset && ["127.0.0.1", "localhost"].includes(location.hostname)) {
       try { await window.OfflineLoginReset.recover(); }
       catch (error) {
@@ -15322,44 +15407,7 @@ const App = (() => {
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) void synchronizeAfterReconnect("foreground");
     });
-    navigator.serviceWorker?.addEventListener("message", (event) => {
-      if (event.data?.type === "OFFLINE_MUTATION_CONFIRMED") {
-        const entity = event.data.entity || "";
-        notifyAdminPeers({
-          core: ["business_settings", "restaurant_tables", "menu_categories", "menu_items", "rpc:save_table_zones"].includes(entity),
-          operational: ["table_sessions", "session_items", "service_requests", "rpc:record_session_payment", "rpc:replay_table_session_change",
-            "rpc:acknowledge_service_requests", "rpc:resolve_bill", "rpc:create_service_request", "rpc:create_service_requests_batch"].includes(entity),
-          users: ["app_users", "rpc:save_user", "rpc:delete_user"].includes(entity)
-        });
-        return;
-      }
-      if (event.data?.type === "OFFLINE_SESSION_REMAPPED") {
-        applyOfflineSessionRemap(event.data);
-        return;
-      }
-      if (event.data?.type === "OFFLINE_SYNC_ISSUE") {
-        console.warn("[SYNC] operacion pendiente de revision", event.data);
-        void (async () => {
-          await refreshCoreNow();
-          if (state.page === "admin") await refreshAdminNow();
-        })();
-        return;
-      }
-      if (event.data?.type !== "OFFLINE_QUEUE_FLUSHED") return;
-      notifyAdminPeers({ core:true, operational:true, users:true });
-      if (state.page === "admin" && state.currentUser) void flushAppsScriptOutbox();
-      void (async () => {
-        await refreshCoreNow();
-        if (state.page === "admin") {
-          await refreshAdminNow();
-          await flushAppsScriptOutbox();
-          await refreshRemoteStorageNow();
-          if (isBoss()) await loadUsers();
-          showAdminSection(state.activeAdminSection || "dashboard");
-        }
-        if (state.page === "client" && state.currentTable) await hydrateSelectedTable(state.currentTable.id);
-      })();
-    });
+    navigator.serviceWorker?.addEventListener("message", handleOfflineSyncMessage);
     if (!connect()) {
       document.body.innerHTML = `
         <main class="setup-screen">

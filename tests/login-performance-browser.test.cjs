@@ -49,8 +49,8 @@ test('login real con 20000 facturas: escucha de inmediato, valida una vez y deja
       window.dataGate = gate('releaseData'); window.authGate = gate('releaseAuth');
       window.setupGate = gate('releaseSetup'); window.pwaGate = gate('releasePwa');
       window.resetGate = gate('releaseReset'); window.enrollmentGate = gate('releaseEnrollment');
-      const worker = { postMessage(message, ports) { ports?.[0]?.postMessage({ ok: true, pending: 0, syncing: 0, confirmed: 0, failed: 0, conflict: 0, counts: { pending: 0, syncing: 0 } }); } };
-      const sw = { controller: null, ready: window.pwaGate, addEventListener() {}, removeEventListener() {},
+      const worker = { postMessage(message, ports) { ports?.[0]?.postMessage({ ok: true, pending: 0, syncing: 0, confirmed: 0, failed: 0, conflict: 0, blockingRecords: [], counts: { pending: 0, syncing: 0 } }); } };
+      const sw = { controller: null, ready: window.pwaGate, addEventListener(type, handler) { if (type === 'message') window.workerMessage = handler; }, removeEventListener() {},
         register: () => window.pwaGate.then(() => { sw.controller = worker; return { active: worker }; }) };
       Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: sw });
       window.OfflineLoginReset = { recover: async () => ({ ok: true }), reset: async () => {
@@ -98,6 +98,12 @@ test('login real con 20000 facturas: escucha de inmediato, valida una vez y deja
       window.startup.catch(error => { window.startupError = error.message; });
     });
     await page.waitForFunction(() => window.connected, null, { timeout: 1500 });
+    if (offline) {
+      await page.evaluate(() => workerMessage({ data: { type: 'OFFLINE_QUEUE_FLUSHED' } }));
+      await page.waitForTimeout(50);
+      assert.equal(await page.evaluate(() => loginCalls.includes('getBootstrapData') || loginCalls.includes('getAdminSnapshot')), false,
+        'Worker notifications must wait for the authenticated local state.');
+    }
     await page.locator('#loginForm input[name="username"]').fill('caja');
     await page.locator('#loginForm input[name="pin"]').fill('1234');
     await page.locator('#loginForm button[type="submit"]').click();
@@ -107,16 +113,24 @@ test('login real con 20000 facturas: escucha de inmediato, valida una vez y deja
     await page.evaluate(() => { window.acceptedAt = performance.now(); releaseAuth(); });
     await page.waitForFunction(() => loginPerfApi.state.currentUser?.id === 'cashier');
     if (offline) {
-      assert.equal(await page.evaluate(() => loginEvents.includes('hydrate-start')), false);
-      await page.evaluate(() => releasePwa());
+      assert.equal(await page.evaluate(() => loginEvents.includes('hydrate-start')), true);
+      assert.equal(await page.evaluate(() => loginEvents.includes('reset-start')), false);
+      await page.evaluate(() => { window.dataReadyAt = performance.now(); releaseData(); releasePwa(); });
       await page.waitForFunction(() => loginEvents.includes('reset-start'));
-      assert.equal(await page.evaluate(() => loginEvents.includes('hydrate-start')), false);
+      await page.evaluate(() => workerMessage({ data: { type: 'OFFLINE_QUEUE_FLUSHED' } }));
+      await page.waitForTimeout(50);
+      assert.equal(await page.evaluate(() => loginCalls.includes('getBootstrapData') || loginCalls.includes('getAdminSnapshot')), false,
+        'Reset cannot race a sync response or consume unhydrated local state.');
+      assert.equal(await page.evaluate(() => loginEvents.includes('enroll-start')), false);
+      assert.equal(await page.evaluate(() => loginPerfApi.state.adminStartupPending), true);
       await page.evaluate(() => releaseReset());
     }
     await page.waitForFunction(() => loginEvents.includes('hydrate-start'));
-    assert.equal(await page.evaluate(() => loginEvents.includes('enroll-start')), false);
-    assert.equal(await page.evaluate(() => loginPerfApi.state.adminStartupPending), true);
-    await page.evaluate(() => { window.dataReadyAt = performance.now(); releaseData(); });
+    if (!offline) {
+      assert.equal(await page.evaluate(() => loginEvents.includes('enroll-start')), false);
+      assert.equal(await page.evaluate(() => loginPerfApi.state.adminStartupPending), true);
+      await page.evaluate(() => { window.dataReadyAt = performance.now(); releaseData(); });
+    }
     await page.waitForFunction(() => !loginPerfApi.state.adminStartupPending && loginPerfApi.state.invoiceHistory.length === 20000);
     await page.waitForFunction(() => document.querySelector('[data-admin-section].section-active'));
     const result = await page.evaluate(() => ({ localPort: location.port, dataToReadyMs: performance.now() - dataReadyAt,

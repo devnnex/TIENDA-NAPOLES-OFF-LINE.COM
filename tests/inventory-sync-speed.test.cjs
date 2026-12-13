@@ -27,6 +27,7 @@ const context = vm.createContext({
 });
 vm.runInContext(`${source.match(/^const REMOTE_STORAGE_POLL_MS = \d+;/m)[0]}
 ${section("  const startRemoteStoragePolling =", "  const queueInventoryUpsert =")}
+${section("  const handleOfflineSyncMessage =", "  const initAdmin =")}
 ${section('    navigator.serviceWorker?.addEventListener("message",', '    if (!connect())')}
 globalThis.startPolling = startRemoteStoragePolling;`, context);
 

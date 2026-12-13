@@ -79,10 +79,10 @@ test('Preparar categorias no retrasa la interfaz ni devuelve al usuario a otra s
     localStorage: { getItem: () => '0', setItem() {} },
     readLocalJson: () => ({}), USER_CREDENTIALS_CACHE_KEY: 'pins',
     window: { addEventListener() {} }, history: { replaceState() {} },
-    hydrateDurableLocalState: async () => {}, yieldAdminLogin: async () => {},
+    hydrateDurableLocalState: async () => {}, hydrateDurableKey: async () => {}, bootstrapCacheKey: () => 'staff', yieldAdminLogin: async () => {},
     startPendingOfflineEnrollment() {}, navigator: { serviceWorker: { controller: {} } },
     setLoading() {}, waitForAdminLogin: async () => calls.push('validated'),
-    resetOfflineBrowserOnLogin: async () => calls.push('reset'),
+    readOfflineAdminSnapshot: () => null, applyCurrentUser: () => calls.push('reveal'),
     loadBootstrap: () => { calls.push('cache'); return Promise.resolve(true); },
     loadInventoryStore() {}, loadUsers: async () => [], renderUsers() {},
     renderAdminShell: () => calls.push('shell'), renderBusinessForm() {},
@@ -94,11 +94,10 @@ test('Preparar categorias no retrasa la interfaz ni devuelve al usuario a otra s
   vm.runInContext(section('initAdmin', 'resumeRealtimeReception') + ';globalThis.init = initAdmin;', context);
   await context.init();
   assert.ok(calls.indexOf('validated') < calls.indexOf('cache'));
-  assert.ok(calls.indexOf('validated') < calls.indexOf('reset'));
-  assert.ok(calls.indexOf('reset') < calls.indexOf('cache'));
   assert.ok(calls.indexOf('cache') < calls.indexOf('shell'));
+  assert.ok(calls.indexOf('shell') < calls.indexOf('reveal'));
   assert.ok(calls.includes('storage'), 'Termina aunque la preparacion de categorias siga pendiente');
-  assert.ok(calls.lastIndexOf('accounts') > calls.indexOf('dashboard'));
+  assert.equal(calls.filter(call => call === 'dashboard').length, 1);
 });
 
 const worker = fs.readFileSync(path.join(__dirname, '..', 'service-worker.js'), 'utf8');

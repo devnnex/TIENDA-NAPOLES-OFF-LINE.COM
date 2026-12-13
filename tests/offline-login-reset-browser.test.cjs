@@ -99,25 +99,6 @@ test('La limpieza con service worker real elimina el registro; otra ventana abie
  }finally{await session.close();}
 });
 
-test('El reinicio usado por el login conserva al usuario y entrega de nuevo el control al service worker',async()=>{
- const session=await launch();try{
-  const {context,page}=await boot(session);
-  await page.evaluate(async()=>{
-   const db=await new Promise(resolve=>{const request=indexedDB.open('tienda-napoles-offline-sync-v1');request.onsuccess=()=>resolve(request.result);});
-   await new Promise(resolve=>{const tx=db.transaction('entries','readwrite');tx.objectStore('entries').clear();tx.oncomplete=resolve;});db.close();
-  });
-  const source=fs.readFileSync(path.join(root,'app.js'),'utf8').replace('  return { init };','  return { init, state, resetOfflineBrowserOnLogin };').replace('document.addEventListener("DOMContentLoaded", App.init);','window.resetApi=App;');
-  await page.addScriptTag({content:source});
-  const result=await page.evaluate(async()=>{
-   Object.assign(resetApi.state,{page:'admin',authToken:'new-login-token',currentUser:{id:'test-user',role:'boss'}});
-   const ok=await resetApi.resetOfflineBrowserOnLogin();
-   return {ok,user:resetApi.state.currentUser.id,token:sessionStorage.getItem('la_licorera_17_admin_token'),controlled:Boolean(navigator.serviceWorker.controller),resetting:resetApi.state.loginStorageResetting};
-  });
-  assert.deepEqual(result,{ok:true,user:'test-user',token:'new-login-token',controlled:true,resetting:false});
-  await context.close();
- }finally{await session.close();}
-});
-
 test('Otra ventana aplaza la limpieza sin aviso, sin copiar ni borrar datos y sin pausar la sincronizacion',async()=>{
  const session=await launch();try{
   const {context,page}=await boot(session);
@@ -138,24 +119,13 @@ test('Otra ventana aplaza la limpieza sin aviso, sin copiar ni borrar datos y si
   assert.equal(deferred.before,0);assert.equal(deferred.after,0);assert.equal(deferred.controlled,true);
   assert.ok(deferred.cacheNames.includes('obsolete-app-assets'));
   assert.deepEqual(requests,[],'A skipped cleanup must not snapshot or call the backup endpoint.');
-  const source=fs.readFileSync(path.join(root,'app.js'),'utf8').replace('  return { init };','  return { init, state, resetOfflineBrowserOnLogin };').replace('document.addEventListener("DOMContentLoaded", App.init);','window.resetApi=App;');
-  await page.addScriptTag({content:source});
-  const result=await page.evaluate(async()=>{
-   Object.assign(resetApi.state,{page:'admin',authToken:'current-login',currentUser:{id:'cashier',role:'boss'}});
-   const ok=await resetApi.resetOfflineBrowserOnLogin();
-   const status=await new Promise(resolve=>{
+  const status=await page.evaluate(()=>new Promise(resolve=>{
     const channel=new MessageChannel();const timer=setTimeout(()=>{channel.port1.close();resolve(null);},3000);
     channel.port1.onmessage=event=>{clearTimeout(timer);channel.port1.close();resolve(event.data);};
     navigator.serviceWorker.controller.postMessage({type:'GET_OFFLINE_SYNC_STATUS'},[channel.port2]);
-   });
-   return {ok,toastCount:document.querySelectorAll('.system-modal').length,resetting:resetApi.state.loginStorageResetting,
-    token:sessionStorage.getItem('la_licorera_17_admin_token'),user:resetApi.state.currentUser.id,status};
-  });
-  assert.equal(result.toastCount,0,'No business-facing warning for an expected multiwindow deferral.');
-  assert.equal(result.ok,false,'A deferred cleanup is not reported as completed.');
-  assert.equal(result.resetting,false);assert.equal(result.token,'current-login');assert.equal(result.user,'cashier');
-  assert.equal(result.status?.ok,true,'The existing worker still handles sync requests.');
-  assert.equal(result.status.counts.pending,1,'The pending sale is still queued.');
+  }));
+  assert.equal(status?.ok,true,'The existing worker still handles sync requests.');
+  assert.equal(status.counts.pending,1,'The pending sale is still queued.');
   assert.equal(await other.evaluate(()=>localStorage.getItem('inventory')),'{"stock":7}');
   assert.match(await other.evaluate(()=>localStorage.getItem('tienda_napoles_walk_in_drafts_v1')),/pending-sale/);
   assert.deepEqual(requests,[]);
@@ -163,21 +133,14 @@ test('Otra ventana aplaza la limpieza sin aviso, sin copiar ni borrar datos y si
  }finally{await session.close();}
 });
 
-test('El mantenimiento de acceso fallido conserva los datos y la sesion sin mostrar un aviso al usuario',async()=>{
+test('Si el respaldo falla, el mantenimiento conserva los datos locales', async () => {
  const session=await launch();try{
   const {context,page}=await boot(session);
-  await page.route('**/__tienda_napoles_browser_reset',route=>route.fulfill({status:503,body:'backup failed'}));
-  const source=fs.readFileSync(path.join(root,'app.js'),'utf8').replace('  return { init };','  return { init, state, resetOfflineBrowserOnLogin };').replace('document.addEventListener("DOMContentLoaded", App.init);','window.resetApi=App;');
-  await page.addScriptTag({content:source});
-  const result=await page.evaluate(async()=>{
-   Object.assign(resetApi.state,{page:'admin',authToken:'current-login',currentUser:{id:'cashier',role:'boss'}});
-   const ok=await resetApi.resetOfflineBrowserOnLogin();
-   return {ok,notice:document.querySelector('.system-modal.error')?.textContent,inventory:localStorage.getItem('inventory'),resetting:resetApi.state.loginStorageResetting,
-    drafts:localStorage.getItem('tienda_napoles_walk_in_drafts_v1'),token:sessionStorage.getItem('la_licorera_17_admin_token'),user:resetApi.state.currentUser.id};
-  });
-  assert.equal(result.ok,false);assert.equal(result.notice,undefined);
-  assert.equal(result.inventory,'{"stock":7}');assert.equal(result.resetting,false);
-  assert.match(result.drafts,/pending-sale/);assert.equal(result.token,'current-login');assert.equal(result.user,'cashier');
+  await page.route('**/__tienda_napoles_browser_reset', route=>route.fulfill({status:503,body:'backup failed'}));
+  const result=await page.evaluate(()=>OfflineLoginReset.reset());
+  assert.equal(result.ok,false);
+  assert.equal(await page.evaluate(()=>localStorage.getItem('inventory')),'{"stock":7}');
+  assert.match(await page.evaluate(()=>localStorage.getItem('tienda_napoles_walk_in_drafts_v1')),/pending-sale/);
   await context.close();
  }finally{await session.close();}
 });

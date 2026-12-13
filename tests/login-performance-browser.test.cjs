@@ -30,7 +30,14 @@ test('login real con 20000 facturas: escucha de inmediato, valida una vez y deja
     for (const name of ['lucide.min.js', 'qrcode.min.js']) await page.addScriptTag({ path: path.join(root, 'vendor', name) });
     const dbName = /const LOCAL_DATA_DB = "([^"]+)"/.exec(source)[1];
     const invoiceKey = /const INVOICE_STORAGE_KEY = "([^"]+)"/.exec(source)[1];
-    await page.evaluate(async ({ dbName, invoiceKey }) => {
+    await page.evaluate(async ({ dbName, invoiceKey, snapshotKey }) => {
+      localStorage.setItem('la_licorera_17_supabase_bootstrap_v2_admin_staff', JSON.stringify({
+        business: { business_name: 'Prueba', tips_enabled: false, accent_color: '#f05a28' },
+        tables: [{ id: 'table-1', table_number: 1, table_name: 'Mesa 1', is_active: true }], categories: [], items: []
+      }));
+      localStorage.setItem(snapshotKey, JSON.stringify({ requests: [], sessions: [{
+        id: 'open-tab', status: 'open', table_id: 'table-1', session_items: [{ id: 'line', quantity: 2, unit_price: 6000, status: 'served' }]
+      }] }));
       const db = await new Promise(resolve => {
         const request = indexedDB.open(dbName, 1);
         request.onupgradeneeded = () => request.result.createObjectStore('records', { keyPath: 'key' });
@@ -48,22 +55,34 @@ test('login real con 20000 facturas: escucha de inmediato, valida una vez y deja
       const gate = name => new Promise(resolve => { window[name] = resolve; });
       window.dataGate = gate('releaseData'); window.authGate = gate('releaseAuth');
       window.setupGate = gate('releaseSetup'); window.pwaGate = gate('releasePwa');
-      window.resetGate = gate('releaseReset'); window.enrollmentGate = gate('releaseEnrollment');
+      window.enrollmentGate = gate('releaseEnrollment');
       const worker = { postMessage(message, ports) { ports?.[0]?.postMessage({ ok: true, pending: 0, syncing: 0, confirmed: 0, failed: 0, conflict: 0, blockingRecords: [], counts: { pending: 0, syncing: 0 } }); } };
-      const sw = { controller: null, ready: window.pwaGate, addEventListener(type, handler) { if (type === 'message') window.workerMessage = handler; }, removeEventListener() {},
-        register: () => window.pwaGate.then(() => { sw.controller = worker; return { active: worker }; }) };
+      const listeners = new Map();
+      const sw = { controller: null, ready: window.pwaGate,
+        addEventListener(type, handler) {
+          if (type === 'message') window.workerMessage = handler;
+          if (type === 'controllerchange') listeners.set(type, handler);
+        },
+        removeEventListener() {},
+        register: () => window.pwaGate.then(() => {
+          sw.controller = worker;
+          listeners.get('controllerchange')?.();
+          return { active: worker };
+        }) };
       Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: sw });
       window.OfflineLoginReset = { recover: async () => ({ ok: true }), reset: async () => {
-        loginEvents.push('reset-start'); await resetGate; loginEvents.push('reset-end'); return { ok: true };
+        throw new Error('A normal login must not rebuild browser storage');
       } };
       const nativeFetch = window.fetch;
       window.fetch = async (input, options) => {
         if (String(input).endsWith('/__tienda_napoles_login')) {
-          loginEvents.push('enroll-start'); await enrollmentGate; return Response.json({ ok: true });
+          loginEvents.push('enroll-start'); await enrollmentGate;
+          const temporaryFailure = loginEvents.filter(event => event === 'enroll-start').length === 1;
+          return Response.json({ ok: !temporaryFailure }, { status: temporaryFailure ? 503 : 200 });
         }
         return nativeFetch(input, options);
       };
-    }, { dbName, invoiceKey });
+    }, { dbName, invoiceKey, snapshotKey: /const OFFLINE_ADMIN_SNAPSHOT_KEY = "([^"]+)"/.exec(source)[1] });
     const code = source.replace(/webAppUrl:\s*"[^"]*"/, 'webAppUrl: ""')
       .replace('  const hydrateDurableLocalState = async () => {', '  const hydrateDurableLocalState = async () => { window.loginEvents.push("hydrate-start"); await window.dataGate;')
       .replace('if (!connect()) {', 'if (!window.loginTestConnect()) {')
@@ -112,36 +131,29 @@ test('login real con 20000 facturas: escucha de inmediato, valida una vez y deja
     assert.equal(await page.evaluate(() => document.body.classList.contains('admin-authenticated')), false);
     await page.evaluate(() => { window.acceptedAt = performance.now(); releaseAuth(); });
     await page.waitForFunction(() => loginPerfApi.state.currentUser?.id === 'cashier');
-    if (offline) {
-      assert.equal(await page.evaluate(() => loginEvents.includes('hydrate-start')), true);
-      assert.equal(await page.evaluate(() => loginEvents.includes('reset-start')), false);
-      await page.evaluate(() => { window.dataReadyAt = performance.now(); releaseData(); releasePwa(); });
-      await page.waitForFunction(() => loginEvents.includes('reset-start'));
-      await page.evaluate(() => workerMessage({ data: { type: 'OFFLINE_QUEUE_FLUSHED' } }));
-      await page.waitForTimeout(50);
-      assert.equal(await page.evaluate(() => loginCalls.includes('getBootstrapData') || loginCalls.includes('getAdminSnapshot')), false,
-        'Reset cannot race a sync response or consume unhydrated local state.');
-      assert.equal(await page.evaluate(() => loginEvents.includes('enroll-start')), false);
-      assert.equal(await page.evaluate(() => loginPerfApi.state.adminStartupPending), true);
-      await page.evaluate(() => releaseReset());
-    }
     await page.waitForFunction(() => loginEvents.includes('hydrate-start'));
-    if (!offline) {
-      assert.equal(await page.evaluate(() => loginEvents.includes('enroll-start')), false);
-      assert.equal(await page.evaluate(() => loginPerfApi.state.adminStartupPending), true);
-      await page.evaluate(() => { window.dataReadyAt = performance.now(); releaseData(); });
-    }
+    assert.equal(await page.evaluate(() => loginEvents.includes('enroll-start')), false);
+    assert.equal(await page.evaluate(() => loginPerfApi.state.adminStartupPending), true);
+    assert.equal(await page.evaluate(() => document.body.classList.contains('admin-authenticated')), false);
+    await page.evaluate(() => { window.dataReadyAt = performance.now(); releaseData(); });
     await page.waitForFunction(() => !loginPerfApi.state.adminStartupPending && loginPerfApi.state.invoiceHistory.length === 20000);
     await page.waitForFunction(() => document.querySelector('[data-admin-section].section-active'));
     const result = await page.evaluate(() => ({ localPort: location.port, dataToReadyMs: performance.now() - dataReadyAt,
+      tables: document.querySelector('#metricTables')?.textContent, open: document.querySelector('#metricOpen')?.textContent,
+      controlled: Boolean(navigator.serviceWorker.controller),
       history: loginPerfApi.state.invoiceHistory.length, loginRpcs: loginCalls.filter(name => name === 'login').length,
       setupRpcs: loginCalls.filter(name => name === 'getInitialSetupStatus').length,
       hydrations: loginEvents.filter(name => name === 'hydrate-start').length, events: [...loginEvents], error: window.startupError }));
     assert.equal(result.loginRpcs, 1); assert.equal(result.setupRpcs, offline ? 1 : 0); assert.equal(result.hydrations, 1);
     assert.equal(result.error, undefined);
+    assert.equal(result.controlled, false, 'The panel is ready while service worker registration is still pending');
+    assert.equal(result.tables, '1'); assert.equal(result.open, '1');
     if (offline) await page.waitForFunction(() => loginEvents.includes('enroll-start'));
     await page.evaluate(() => { releaseSetup(); releasePwa(); releaseEnrollment(); });
     await page.evaluate(() => startup);
+    await page.waitForFunction(() => loginCalls.includes('getAdminSnapshot') && document.querySelector('#metricOpen')?.textContent === '0');
+    await page.waitForFunction(() => loginEvents.filter(event => event === 'enroll-start').length === 2);
+    assert.equal(await page.locator('.system-modal.error').count(), 0, 'Transient local enrollment failure stays off the POS UI');
     assert.deepEqual(errors, []);
     t.diagnostic(JSON.stringify({ project: offline ? 'offline' : 'bca', ...result }));
   } finally { await browser?.close(); await new Promise(resolve => server.close(resolve)); }

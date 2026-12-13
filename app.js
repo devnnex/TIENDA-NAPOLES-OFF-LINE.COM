@@ -1315,10 +1315,10 @@ const App = (() => {
   };
 
   let bootstrapPromise = null;
-  const bootstrapCacheKey = () => {
+  const bootstrapCacheKey = (staff = Boolean(state.authToken)) => {
     const params = new URLSearchParams(location.search);
     const code = params.get("mesa") || params.get("table") || params.get("t") || params.get("qr") || "none";
-    return `la_licorera_17_supabase_bootstrap_v2_${state.page}_${state.authToken ? "staff" : encodeURIComponent(code)}`;
+    return `la_licorera_17_supabase_bootstrap_v2_${state.page}_${staff ? "staff" : encodeURIComponent(code)}`;
   };
 
   const tableValueFromUrl = () => {
@@ -1331,12 +1331,13 @@ const App = (() => {
     categories: state.categories,
     items: state.items
   });
-  const loadBootstrap = async () => {
+  const loadBootstrap = async ({ cacheHydrated = false } = {}) => {
     if (bootstrapPromise) return bootstrapPromise;
     const readScope = state.authToken || "";
     const cacheKey = bootstrapCacheKey();
-    const cacheBaseline = state.page === "admin" ? JSON.parse(JSON.stringify({business:state.business,tables:state.tables,categories:state.categories,items:state.items})) : null;
-    await hydrateDurableKey(cacheKey);
+    const cacheBaseline = !cacheHydrated && state.page === "admin"
+      ? JSON.parse(JSON.stringify({business:state.business,tables:state.tables,categories:state.categories,items:state.items})) : null;
+    if (!cacheHydrated) await hydrateDurableKey(cacheKey);
     if ((state.authToken || "") !== readScope) return false;
     const applyBootstrap = (data) => {
       if (!data?.business || !Array.isArray(data.tables) || !Array.isArray(data.categories) || !Array.isArray(data.items)) return false;
@@ -3721,7 +3722,7 @@ const App = (() => {
           await refreshBackgroundReports({ force: true });
         }
         if (isBoss()) await loadUsers();
-        showAdminSection(state.activeAdminSection || "dashboard");
+        if (reason !== "startup" && reason !== "worker-ready") showAdminSection(state.activeAdminSection || "dashboard");
       }
       if (state.page === "client" && state.currentTable) await hydrateSelectedTable(state.currentTable.id);
       await initialReads;
@@ -5684,6 +5685,14 @@ const App = (() => {
   const compareRequestArrival = (a, b) =>
     (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0) || String(a.id).localeCompare(String(b.id));
 
+  const restoreCachedSessionClosures = (snapshot) => {
+    (snapshot?.removedSessions || []).forEach((entry) => {
+      if (entry?.id && Date.now() < Number(entry.retainUntil || 0) && !state.optimisticSessionStates.has(entry.id)) {
+        state.optimisticSessionStates.set(entry.id, { mode: "remove", session: null, retainUntil: entry.retainUntil });
+      }
+    });
+  };
+
   const loadAdminData = async () => {
     const readScope = state.authToken || "";
     let cachedSnapshot = readOfflineAdminSnapshot();
@@ -5699,11 +5708,7 @@ const App = (() => {
     const queueBeforeRead = await getOfflineSyncStatus();
     let pendingScope = pendingAdminReadScope(cachedSnapshot, queueBeforeRead);
     if ((state.authToken || "") !== readScope) return false;
-    (cachedSnapshot?.removedSessions || []).forEach((entry) => {
-      if (entry?.id && Date.now() < Number(entry.retainUntil || 0) && !state.optimisticSessionStates.has(entry.id)) {
-        state.optimisticSessionStates.set(entry.id, { mode: "remove", session: null, retainUntil: entry.retainUntil });
-      }
-    });
+    restoreCachedSessionClosures(cachedSnapshot);
     if (!pendingScope.safe) { state.syncFresh.operational = false; return retainCachedSnapshot(); }
     await setScopedAdminRead(true);
     if ((state.authToken || "") !== readScope) return false;
@@ -14597,15 +14602,27 @@ const App = (() => {
       body: JSON.stringify(payload)
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "No se pudo acceder a la autorización local.");
+    if (!response.ok) {
+      const error = new Error(data.error || "No se pudo acceder a la autorización local.");
+      error.status = response.status;
+      throw error;
+    }
     return data;
   };
 
   const rememberOnlineLogin = async (username, pin, session) => {
-    try {
-      await offlineLoginRequest({ action: "enroll", username, pin, token: session.token, user: session.user });
-    } catch (error) {
-      toast("Entraste en línea, pero no se pudo preparar el acceso sin internet en este PC.", "error", "offline-login-enroll-failed");
+    for (let attempt = 0; attempt < 2 && state.authToken === session.token; attempt += 1) {
+      try {
+        await offlineLoginRequest({ action: "enroll", username, pin, token: session.token, user: session.user });
+        return;
+      } catch (error) {
+        if (attempt === 0 && navigator.onLine && (!error.status || error.status >= 500)) {
+          await new Promise(resolve => window.setTimeout(resolve, 2500));
+        } else {
+          console.warn("[OFFLINE LOGIN] No se pudo guardar el acceso local.", error.status || error.name);
+          return;
+        }
+      }
     }
   };
 
@@ -14656,7 +14673,7 @@ const App = (() => {
       state.sb.setAuthToken(session.token);
       sessionStorage.setItem("la_licorera_17_admin_token", session.token);
       localStorage.setItem(ADMIN_USER_CACHE_KEY, JSON.stringify(session.user));
-      await rememberOnlineLogin(username, pin, session);
+      void rememberOnlineLogin(username, pin, session);
       state.offlineLoginPending = false;
       state.offlineLoginPin = "";
       state.offlineLoginUsername = "";
@@ -14684,7 +14701,6 @@ const App = (() => {
       if (user) {
         state.currentUser = user;
         localStorage.setItem(ADMIN_USER_CACHE_KEY, JSON.stringify(user));
-        applyCurrentUser();
         return true;
       }
       state.authToken = "";
@@ -14796,8 +14812,6 @@ const App = (() => {
           sessionStorage.setItem("la_licorera_17_admin_token", session.token);
           localStorage.setItem(ADMIN_USER_CACHE_KEY, JSON.stringify(session.user));
           if (!state.offlineLoginPending) pendingOfflineEnrollment = { username, pin, session };
-          applyCurrentUser();
-          setLoading(true);
           resolve(true);
         } finally {
           loginInProgress = false;
@@ -15193,59 +15207,6 @@ const App = (() => {
     location.reload();
   };
 
-  const refreshOfflineLoginCache = async () => {
-    try {
-      const registration = await navigator.serviceWorker?.ready;
-      const worker = navigator.serviceWorker?.controller || registration?.active;
-      worker?.postMessage({ type: "REFRESH_LOGIN_CACHE" });
-    } catch (_) { /* La limpieza no interrumpe el inicio de sesión. */ }
-  };
-
-  const resetOfflineBrowserOnLogin = async () => {
-    if (!window.OfflineLoginReset) return false;
-    state.loginStorageResetting = true;
-    try {
-      const result = await window.OfflineLoginReset.reset({
-        beforeClear: async () => {
-          if (!await flushDurableWrites()) throw new Error("pending_durable_writes");
-          const database = await localDataDbPromise;
-          database?.close();
-          localDataDbPromise = null;
-        },
-        afterClear: async () => {
-          localDataDbPromise = null;
-          state.pwaRegistrationPromise = null;
-          const registration = await registerPwa();
-          if (!registration) throw new Error("offline_worker_unavailable");
-          const controlled = await new Promise(resolve => {
-            let settled = false;
-            const finish = ready => {
-              if (settled) return;
-              settled = true; window.clearTimeout(timer);
-              navigator.serviceWorker.removeEventListener("controllerchange", check);
-              resolve(ready);
-            };
-            const check = () => {
-              if (registration.active && navigator.serviceWorker.controller === registration.active) finish(true);
-            };
-            const timer = window.setTimeout(() => finish(false), 5000);
-            navigator.serviceWorker.addEventListener("controllerchange", check);
-            check();
-          });
-          if (!controlled) throw new Error("offline_worker_not_ready");
-        }
-      });
-      // Authentication lives in memory during the reset; keep the current user.
-      sessionStorage.setItem("la_licorera_17_admin_token", state.authToken);
-      localStorage.setItem(ADMIN_USER_CACHE_KEY, JSON.stringify(state.currentUser));
-      console.info("[LOGIN STORAGE]", result);
-      return result.ok;
-    } finally {
-      state.loginStorageResetting = false;
-      reportNetworkStatus(navigator.onLine && !state.offlineLoginPending);
-    }
-  };
-
   const handleOfflineSyncMessage = (event) => {
     // Conserva incluso los remapeos de sesiones hasta recuperar y preparar el estado local.
     if (state.page === "admin" && (state.adminStartupPending || state.loginStorageResetting)) {
@@ -15300,16 +15261,27 @@ const App = (() => {
       history.replaceState(null, "", `${launchUrl.pathname}${launchUrl.search}${launchUrl.hash}`);
     }
     const pendingScan = new URLSearchParams(location.search).get("scan") || "";
-    const durableReady = hydrateDurableLocalState();
+    const durableReady = Promise.all([
+      hydrateDurableLocalState(),
+      hydrateDurableKey(bootstrapCacheKey(true))
+    ]);
     void durableReady.catch(() => undefined);
     await waitForAdminLogin();
     await durableReady;
-    if (!navigator.serviceWorker?.controller && await registerPwa()) await waitForPwaController();
-    await resetOfflineBrowserOnLogin();
-    const bootstrapReady = loadBootstrap();
+    const bootstrapReady = loadBootstrap({ cacheHydrated: true });
     const cachedPins = readLocalJson(USER_CREDENTIALS_CACHE_KEY, {});
     state.userCredentialPins = cachedPins && typeof cachedPins === "object" && !Array.isArray(cachedPins) ? cachedPins : {};
     loadInventoryStore();
+    const cachedOperations = readOfflineAdminSnapshot();
+    if (cachedOperations) {
+      restoreCachedSessionClosures(cachedOperations);
+      state.sessions = mergeOptimisticSessions(cachedOperations.sessions);
+      if (state.offlineLoginPending || !navigator.onLine) {
+        const completed = rememberCompletedAdminRequests();
+        state.requests = mergeOptimisticRequests(cachedOperations.requests.filter((request) => request.status !== "pending" || !completed.has(request.id)));
+        state.posFeatures = cachedOperations.posFeatures || {};
+      }
+    }
     state.adminStartupPending = false;
     state.soundEnabled = localStorage.getItem("waiter_alarm_enabled") !== "0";
     if (state.soundEnabled) localStorage.setItem("waiter_alarm_enabled", "1");
@@ -15320,22 +15292,21 @@ const App = (() => {
     showAdminSection(initialSection);
     updateAlarmButton();
     bindAdmin();
-    startSalesShift();
     armAlarmOnFirstGesture();
+    applyCurrentUser();
+    setLoading(false);
+    await yieldAdminLogin();
+    startSalesShift();
     subscribeAdmin();
     startAdminPolling();
     startAlarmLoop();
-    setLoading(false);
     for (const data of (state.deferredOfflineSyncMessages || []).splice(0)) handleOfflineSyncMessage({ data });
-    await yieldAdminLogin();
     void loadUsers().then(renderUsers);
     startPendingOfflineEnrollment();
-    await bootstrapReady;
-    void ensurePresetCategories();
-    renderAdminShell();
-    renderBusinessForm();
-    showAdminSection(state.activeAdminSection || initialSection);
-    renderTableFormQr();
+    void bootstrapReady.then((ready) => {
+      if (ready) void ensurePresetCategories();
+      if (state.activeAdminSection === "brand" && !state.outdoorTableDraftDirty) renderBusinessForm();
+    });
     void recoverPendingCheckouts();
     initRemoteStorage();
     startRemoteStoragePolling();
@@ -15345,13 +15316,12 @@ const App = (() => {
       void refreshBackgroundReports({ force: true });
     });
     if (pendingScan) {
+      await bootstrapReady;
       const cleanUrl = new URL(location.href);
       cleanUrl.searchParams.delete("scan");
       history.replaceState(null, "", `${cleanUrl.pathname}${cleanUrl.search}#service`);
       await openScannedTable(pendingScan);
     }
-    // El shell queda visible al instante; el snapshot pesado llega sin bloquear la interfaz.
-    void refreshAdminNow();
   };
 
   const resumeRealtimeReception = () => {
@@ -15407,6 +15377,14 @@ const App = (() => {
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) void synchronizeAfterReconnect("foreground");
     });
+    if (state.page === "admin") navigator.serviceWorker?.addEventListener("controllerchange", () => {
+      reportNetworkStatus(navigator.onLine && !state.offlineLoginPending);
+      if (state.authToken && !state.adminStartupPending) {
+        void synchronizeAfterReconnect("worker-ready").then(() => {
+          if (state.syncFresh.core) void ensurePresetCategories();
+        });
+      }
+    });
     navigator.serviceWorker?.addEventListener("message", handleOfflineSyncMessage);
     if (!connect()) {
       document.body.innerHTML = `
@@ -15447,7 +15425,7 @@ const App = (() => {
     if (state.page === "client") await initClient();
     // El evento `online` no se dispara cuando la aplicacion ya abre con red.
     // Esta reconciliacion inicial garantiza que se descargue el ultimo estado.
-    void synchronizeAfterReconnect("startup");
+    if (state.page !== "admin" || navigator.serviceWorker?.controller) void synchronizeAfterReconnect("startup");
     refreshIcons();
   };
 

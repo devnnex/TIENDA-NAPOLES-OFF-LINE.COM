@@ -3931,6 +3931,8 @@ button:disabled {
 .income-record-detail ul { display: grid; gap: .38rem; margin: 0; padding: 0; list-style: none; }
 .income-record-detail li,
 .income-record-detail dl > div { display: flex; justify-content: space-between; gap: .8rem; padding-bottom: .35rem; border-bottom: 1px dashed rgba(18, 24, 31, .09); font-size: .72rem; }
+.income-record-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .75rem; }
+.income-record-item time { color: var(--muted); font-size: .68rem; font-weight: 650; white-space: nowrap; }
 .income-record-detail dl { display: grid; gap: .35rem; margin: 0; }
 .income-record-detail dt { color: var(--muted); }
 .income-record-detail dd { margin: 0; font-weight: 800; }

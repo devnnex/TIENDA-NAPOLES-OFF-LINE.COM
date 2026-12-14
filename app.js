@@ -7307,8 +7307,18 @@ const App = (() => {
       const superseded = mutation && !pendingMutation && !payload.invoice?.reportRejected && ["record_sale", "edit_sale", "delete_sale"].includes(change.action)
         && mutation !== payload.mutationId;
       if (!superseded) {
-        if (change.action === "edit_sale" && mirror.sales[id]?.reportPrevious && payload.invoice) {
-          payload.invoice = { ...payload.invoice, reportPrevious: mirror.sales[id].reportPrevious };
+        if (change.action === "edit_sale" && mirror.sales[id] && payload.invoice) {
+          const previousInvoice = mirror.sales[id];
+          const previousLines = (previousInvoice.items || []).filter(line => line.id && line.created_at);
+          const consumptionTimestamps = {
+            ...previousInvoice.consumptionTimestamps,
+            ...Object.fromEntries(previousLines.map(line => [line.id, line.created_at]))
+          };
+          payload.invoice = {
+            ...payload.invoice,
+            ...(previousInvoice.reportPrevious ? { reportPrevious: previousInvoice.reportPrevious } : {}),
+            ...(Object.keys(consumptionTimestamps).length ? { consumptionTimestamps } : {})
+          };
         }
         if (pendingMutation) mirror.pendingSaleMutations[id] = payload.mutationId;
         else if (isMutation) delete mirror.pendingSaleMutations[id];
@@ -9138,6 +9148,7 @@ const App = (() => {
         const unitCost = Number(line.unit_cost ?? state.inventoryMeta[line.menu_item_id]?.costPrice ?? 0);
         return {
           lineId: line.id || "",
+          createdAt: line.created_at,
           menuItemId: line.menu_item_id || null,
           name: line.item_name || "Producto",
           quantity,
@@ -9326,7 +9337,7 @@ const App = (() => {
     const recordsTarget = $("#incomeRecords");
     const summaryTarget = $("#incomeFilterSummary");
     if (!kpis || !payments || !recordsTarget) return;
-    const report = state.incomeReport?.awaitingBackend ? null : state.incomeReport;
+    const report = state.incomeReport?.awaitingBackend ? null : incomeReportWithConsumptionTimestamps(state.incomeReport);
     const shiftSignature = report ? JSON.stringify({
       filters: report.filters, totals: report.totals, records: report.records,
       recordRows: report.recordRows, recordKeys: report.recordKeys, totalRecords: report.totalRecords,
@@ -9397,7 +9408,11 @@ const App = (() => {
     const rowRenderers = allRecords.length
       ? visibleRecords.map((record) => () => {
           const paymentBadges = (product ? [] : record.payments || []).map((payment) => `<span>${escapeHTML(incomePaymentLabel(payment.method))} <strong>${money(payment.amount)}</strong></span>`).join("");
-          const itemRows = (record.items || []).map((item) => `<li><span>${Number(item.quantity || 0).toLocaleString("es-CO", { maximumFractionDigits: 2 })} × ${escapeHTML(item.name)}</span><strong>${money(item.total)}</strong></li>`).join("");
+          const itemRows = (record.items || []).map((item) => {
+            const formatted = item.createdAt ? formatConsumptionTimestamp(item.createdAt) : "";
+            const time = formatted ? `<time datetime="${escapeHTML(item.createdAt)}">${escapeHTML(formatted)}</time>` : "";
+            return `<li><span class="income-record-item"><span>${Number(item.quantity || 0).toLocaleString("es-CO", { maximumFractionDigits: 2 })} × ${escapeHTML(item.name)}</span>${time}</span><strong>${money(item.total)}</strong></li>`;
+          }).join("");
           return `<article class="income-record">
             <div class="income-record-main">
               <div class="income-record-invoice"><span>${escapeHTML(record.invoice || "Factura")}</span><small>${escapeHTML(formatIncomeDate(record.date))}</small><div class="income-record-actions"><button class="icon-btn" type="button" data-print-income="${escapeHTML(record.saleId)}" aria-label="Imprimir factura" title="Imprimir factura">${icon("printer", 15)}</button><button class="icon-btn" type="button" data-edit-income="${escapeHTML(record.saleId)}" aria-label="Editar venta">${icon("pencil", 15)}</button><button class="icon-btn danger" type="button" data-delete-income="${escapeHTML(record.saleId)}" aria-label="Eliminar venta completa">${icon("trash-2", 15)}</button></div></div>
@@ -9428,6 +9443,31 @@ const App = (() => {
   };
 
   // Product analysis is a view: original invoices remain available for printing/editing.
+  const incomeConsumptionTimestamps = (invoice) => {
+    const timestamps = new Map(Object.entries(invoice?.consumptionTimestamps || {}));
+    for (const line of invoice?.items || []) {
+      if (line.id && line.created_at) timestamps.set(String(line.id), line.created_at);
+    }
+    return timestamps;
+  };
+
+  const incomeReportWithConsumptionTimestamps = (report) => {
+    if (!report?.records?.length) return report;
+    const localSales = new Map((state.invoiceHistory || []).map(invoice => [String(invoice.id || invoice.sessionId), invoice]));
+    const records = report.records.map(record => {
+      const saleId = String(record.saleId);
+      const invoice = state.reportMirror?.sales?.[saleId] || localSales.get(saleId);
+      const timestamps = incomeConsumptionTimestamps(invoice);
+      if (!timestamps.size) return record;
+      const items = (record.items || []).map(item => {
+        const createdAt = item.createdAt || timestamps.get(String(item.lineId));
+        return createdAt === item.createdAt ? item : { ...item, createdAt };
+      });
+      return { ...record, items };
+    });
+    return { ...report, records };
+  };
+
   const incomeProductSummary = (report, query = report?.filters?.query) => {
     if (!String(query || "").trim()) return null;
     const term = normalizeText(query);
@@ -10051,8 +10091,12 @@ const App = (() => {
   const saveIncomeEdit = async (form) => {
     const record = state.incomeReport?.records?.find((entry) => String(entry.saleId) === String(form.sale_id.value));
     if (!record) return;
+    const invoice = state.reportMirror?.sales?.[record.saleId]
+      || state.invoiceHistory.find(entry => String(entry.id || entry.sessionId) === String(record.saleId));
+    const previousItems = new Map((invoice?.items || []).map(item => [String(item.id), item.created_at]));
     const items = $$('[data-income-line]', form).map((row) => ({
       id: row.dataset.lineId || uid(),
+      created_at: previousItems.get(row.dataset.lineId) || invoice?.consumptionTimestamps?.[row.dataset.lineId],
       menu_item_id: row.dataset.menuItemId || null,
       item_name: row.querySelector('[data-line-field="name"]')?.value.trim() || "",
       quantity: Number(row.querySelector('[data-line-field="quantity"]')?.value || 0),
@@ -10123,6 +10167,7 @@ const App = (() => {
       profit: total - correctedCost,
       items: corrected.items.map((item) => ({
         lineId: item.id,
+        createdAt: item.created_at,
         menuItemId: item.menu_item_id,
         name: item.item_name,
         quantity: item.quantity,
@@ -12022,6 +12067,7 @@ const App = (() => {
       totals: invoiceTotals,
       items: (session.session_items || []).filter((item) => item.status !== "cancelled").map((item) => ({
         id: item.id,
+        created_at: item.created_at,
         menu_item_id: item.menu_item_id || null,
         item_name: item.item_name,
         quantity: Number(item.quantity || 0),

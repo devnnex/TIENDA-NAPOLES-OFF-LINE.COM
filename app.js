@@ -838,11 +838,14 @@ const App = (() => {
     crypto?.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
   const refreshIcons = (scope = document) => {
-    if (scope && window.lucide) window.lucide.createIcons({
-      root: { querySelectorAll: (selector) => {
-        const pending = scope.querySelectorAll(`${selector}:not(svg)`);
-        return scope.matches?.(`${selector}:not(svg)`) ? [scope, ...pending] : pending;
-      } }
+    if (!scope || !window.lucide) return;
+    const roots = Array.isArray(scope) ? scope : [scope];
+    window.lucide.createIcons({
+      root: { querySelectorAll: (selector) => roots.flatMap((root) => {
+        const pendingSelector = `${selector}:not(svg)`;
+        const pending = root.querySelectorAll(pendingSelector);
+        return root.matches?.(pendingSelector) ? [root, ...pending] : [...pending];
+      }) }
     });
   };
 
@@ -860,6 +863,7 @@ const App = (() => {
       }
     };
     let offset = 0;
+    let batchSize = 8;
     if (!append) target.innerHTML = "";
     const paint = () => {
       if (target.rowPaintRevision !== revision || !target.isConnected) return;
@@ -881,15 +885,17 @@ const App = (() => {
       }
       const started = performance.now(), parts = [];
       do { parts.push(renderers[offset++]()); }
-      while (offset < renderers.length && parts.length < 20 && performance.now() - started < 4);
+      while (offset < renderers.length && parts.length < batchSize && performance.now() - started < 4);
       const previousLast = target.lastElementChild;
       target.insertAdjacentHTML("beforeend", parts.join(""));
       const newRows = [];
       for (let row = previousLast ? previousLast.nextElementSibling : target.firstElementChild; row; row = row.nextElementSibling) newRows.push(row);
       // Only visit this batch; scanning the whole document for every batch grows quadratically.
-      for (const row of newRows) refreshIcons(row);
+      refreshIcons(newRows);
       afterPaint?.(newRows);
       if (offset < renderers.length) {
+        const elapsed = Math.max(1, performance.now() - started);
+        batchSize = Math.max(1, Math.min(20, Math.floor(parts.length * 8 / elapsed)));
         if (window.scheduler?.postTask) void window.scheduler.postTask(paint, { priority: "background" });
         else window.setTimeout(paint, 0);
       }
@@ -1144,7 +1150,6 @@ const App = (() => {
     if (section === "users") renderUsers();
     if (section === "assistant") renderAdminAi();
     if (typeof paintRowsProgressively === "function") paintRowsProgressively.resume?.();
-    refreshIcons();
   };
 
   const findTableFromUrl = () => {
@@ -6348,9 +6353,13 @@ const App = (() => {
     const emptyText = normalTables().some((table) => table.is_active !== false)
       ? "No hay mesas que coincidan con este filtro."
       : "Crea las mesas del negocio para comenzar.";
-    box.innerHTML = [1, 2, 3].map(slot => `<button class="compact-table-tile walk-in-table" id="${slot === 1 ? "newWalkInSale" : "newWalkInSale" + slot}" type="button" data-dashboard-walk-in="${slot}" aria-label="Venta individual ${slot}"><span class="table-furniture-icon">${icon("plus", 23)}</span><small>Venta individual ${slot}</small><em data-walk-in-draft-count hidden></em></button>`).join("") + (compactTableTiles(filter, state.dashboardTableGroupFilter, query) || emptyState("Sin mesas", emptyText, "layout-grid"));
+    const markup = [1, 2, 3].map(slot => `<button class="compact-table-tile walk-in-table" id="${slot === 1 ? "newWalkInSale" : "newWalkInSale" + slot}" type="button" data-dashboard-walk-in="${slot}" aria-label="Venta individual ${slot}"><span class="table-furniture-icon">${icon("plus", 23)}</span><small>Venta individual ${slot}</small><em data-walk-in-draft-count hidden></em></button>`).join("") + (compactTableTiles(filter, state.dashboardTableGroupFilter, query) || emptyState("Sin mesas", emptyText, "layout-grid"));
+    if (box.tableTilesMarkup !== markup) {
+      box.tableTilesMarkup = markup;
+      box.innerHTML = markup;
+      refreshIcons(box);
+    }
     renderWalkInDraftBadge();
-    refreshIcons();
   };
 
   const renderServiceTables = () => {
@@ -6362,7 +6371,7 @@ const App = (() => {
     box.innerHTML = compactTableTiles(filter) || emptyState("Sin mesas", filter === "all" ? "Crea una mesa activa para atenderla." : "No hay mesas en esta ubicación.", "armchair");
     renderServicePoints();
     renderServiceWalkInSales();
-    refreshIcons();
+    refreshIcons(box);
   };
 
   const renderServicePoints = () => {
@@ -6398,7 +6407,7 @@ const App = (() => {
     }).join("") : emptyState(`Sin ${kindLabel}s`, `Agrega un puesto de ${kindLabel} para atender clientes aquí.`, state.activeServiceZone === "bar" ? "wine" : "flower-2");
     const addButton = $("#addServicePoint");
     if (addButton) addButton.innerHTML = `${icon("plus", 17)} Agregar ${kindLabel}`;
-    refreshIcons();
+    refreshIcons([box, addButton].filter(Boolean));
   };
 
   const addServicePoint = () => {
@@ -7565,39 +7574,54 @@ const App = (() => {
     if (!select) return;
     const products = new Map(state.items.map(item => [String(item.id), String(item.name || "Producto")]));
     state.inventoryMovements.forEach(row => { if (row.productId && !products.has(String(row.productId))) products.set(String(row.productId), String(row.product || row.productName || row.code || "Producto")); });
-    const markup = '<option value="all">Todos los productos</option>' + [...products].sort((a,b) => a[1].localeCompare(b[1],"es"))
-      .map(([id,name]) => `<option value="${escapeHTML(id)}">${escapeHTML(name)}</option>`).join("");
-    if (select.innerHTML !== markup) select.innerHTML = markup;
-    select.value = state.movementProductFilter || "all";
+    const productEntries = [...products];
+    const signature = JSON.stringify(productEntries);
+    if (select.movementOptionsSignature !== signature) {
+      select.innerHTML = '<option value="all">Todos los productos</option>' + productEntries.sort((a,b) => a[1].localeCompare(b[1],"es"))
+        .map(([id,name]) => `<option value="${escapeHTML(id)}">${escapeHTML(name)}</option>`).join("");
+      select.movementOptionsSignature = signature;
+    }
+    const selected = state.movementProductFilter || "all";
+    if (select.value !== selected) select.value = selected;
     syncMovementProductPicker();
   };
   const syncMovementProductPicker = () => {
     const select=$("#movementProductFilter"),toggle=$("#movementProductToggle"),list=$("#movementProductOptions");
     if(!select || !toggle || !list) return;
     const label=select.selectedOptions[0]?.textContent || "Todos los productos";
-    if(!toggle.dataset.searching) toggle.value=label;
-    toggle.placeholder=label;
+    if (!toggle.dataset.searching && toggle.value !== label) toggle.value = label;
+    if (toggle.placeholder !== label) toggle.placeholder = label;
+    if (list.hidden) return;
     const terms=normalizeText(toggle.dataset.searching ? toggle.value : "").split(/\s+/).filter(Boolean);
-    const options=[...select.options].filter(option=>{
+    const values = [...select.options];
+    const options = terms.length ? values.filter(option => {
       const words=option.textContent.split(/\s+/).map(word=>word[0] || "").join("");
       const text=normalizeText(option.textContent+" "+(state.inventoryMeta?.[option.value]?.code || "")+" "+words);
       return option.value==="all" || terms.every(term=>text.includes(term));
-    });
+    }) : values;
     const markup=options.map(option=>'<button type="button" role="option" id="movement-product-option-'+option.index+'" data-movement-product="'+escapeHTML(option.value)+'" aria-selected="'+String(option.selected)+'">'+escapeHTML(option.textContent)+'</button>').join("")
       +(terms.length && options.length===1 && options[0].value==="all" ? '<span class="movement-product-empty" role="status">Sin coincidencias</span>' : '');
-    if(list.innerHTML!==markup)list.innerHTML=markup;
+    if (list.movementOptionsMarkup !== markup) {
+      list.movementOptionsMarkup = markup;
+      list.innerHTML = markup;
+    }
   };
   const bindMovementProductPicker = () => {
     const select=$("#movementProductFilter"),toggle=$("#movementProductToggle"),list=$("#movementProductOptions"),picker=$("#movementProductPicker");
     if(!select || !toggle || !list || !picker || toggle.dataset.bound) return;
     toggle.dataset.bound="1";
     const close=()=>{if(list.hidden&&!toggle.dataset.searching)return;list.hidden=true;toggle.setAttribute("aria-expanded","false");toggle.removeAttribute("aria-activedescendant");delete toggle.dataset.searching;toggle.value=select.selectedOptions[0]?.textContent || "Todos los productos";};
-    const choose=option=>{if(!option)return;select.value=option.dataset.movementProduct;select.dispatchEvent(new Event("change",{bubbles:true}));close();};
+    const choose=option=>{if(!option)return;select.value=option.dataset.movementProduct;close();select.dispatchEvent(new Event("change",{bubbles:true}));};
     const open=()=>{
+      let bottom = toggle.getBoundingClientRect().bottom;
+      if (bottom > window.innerHeight - 180) {
+        toggle.scrollIntoView({ block: "center", behavior: "instant" });
+        bottom = toggle.getBoundingClientRect().bottom;
+      }
+      list.style.maxHeight = Math.max(96, Math.min(280, window.innerHeight - bottom - 12)) + "px";
+      list.hidden = false;
+      toggle.setAttribute("aria-expanded","true");
       syncMovementProductPicker();
-      if(toggle.getBoundingClientRect().bottom>window.innerHeight-180)toggle.scrollIntoView({block:"center",behavior:"instant"});
-      list.style.maxHeight=Math.max(96,Math.min(280,window.innerHeight-toggle.getBoundingClientRect().bottom-12))+"px";
-      list.hidden=false;toggle.setAttribute("aria-expanded","true");
     };
     toggle.addEventListener("focus",()=>{toggle.dataset.searching="1";toggle.value="";open();});
     toggle.addEventListener("click",()=>{if(list.hidden){toggle.dataset.searching="1";toggle.value="";open();}});
@@ -8100,7 +8124,7 @@ const App = (() => {
     if (typeof paintRowsProgressively === "function") paintRowsProgressively(list, rowRenderers);
     else list.innerHTML = rowRenderers.map(render => render()).join("");
     renderInventoryLiveCalculation();
-    refreshIcons();
+    refreshIcons(metrics);
   };
 
   const movementKind = (movement) => Number(movement.delta ?? movement.quantityChange ?? 0) >= 0 ? "entry" : "exit";
@@ -8310,7 +8334,7 @@ const App = (() => {
     }) : [() => emptyState("Sin movimientos", query ? "No hay coincidencias para este filtro." : "Las entradas y salidas apareceran aqui con su responsable.", "arrow-left-right")];
     if (typeof paintRowsProgressively === "function") paintRowsProgressively(list, rowRenderers);
     else list.innerHTML = rowRenderers.map(render => render()).join("");
-    refreshIcons();
+    refreshIcons(summary);
   };
 
   const pendingInventoryMovementIds = () => {
@@ -9247,7 +9271,7 @@ const App = (() => {
     if (!target) return;
     target.className = `income-report-status is-${tone}`;
     target.innerHTML = `${icon(iconName, 15)} ${escapeHTML(message)}`;
-    refreshIcons();
+    refreshIcons(target);
   };
 
   const renderAdminAi = () => {
@@ -9408,10 +9432,11 @@ const App = (() => {
     const rowRenderers = allRecords.length
       ? visibleRecords.map((record) => () => {
           const paymentBadges = (product ? [] : record.payments || []).map((payment) => `<span>${escapeHTML(incomePaymentLabel(payment.method))} <strong>${money(payment.amount)}</strong></span>`).join("");
+          const quantityFormatter = renderIncomeReport.quantityFormatter ||= new Intl.NumberFormat("es-CO", { maximumFractionDigits: 2 });
           const itemRows = (record.items || []).map((item) => {
             const formatted = item.createdAt ? formatConsumptionTimestamp(item.createdAt) : "";
             const time = formatted ? `<time datetime="${escapeHTML(item.createdAt)}">${escapeHTML(formatted)}</time>` : "";
-            return `<li><span class="income-record-item"><span>${Number(item.quantity || 0).toLocaleString("es-CO", { maximumFractionDigits: 2 })} × ${escapeHTML(item.name)}</span>${time}</span><strong>${money(item.total)}</strong></li>`;
+            return `<li><span class="income-record-item"><span>${quantityFormatter.format(Number(item.quantity || 0))} × ${escapeHTML(item.name)}</span>${time}</span><strong>${money(item.total)}</strong></li>`;
           }).join("");
           return `<article class="income-record">
             <div class="income-record-main">
@@ -9439,7 +9464,7 @@ const App = (() => {
     state.incomeRenderedLocalOnly = Boolean(report.localOnly);
     state.incomeRenderedReport = report;
     state.incomeRenderedShiftSignature = shiftSignature;
-    refreshIcons();
+    refreshIcons([kpis, payments, summaryTarget].filter(Boolean));
   };
 
   // Product analysis is a view: original invoices remain available for printing/editing.
@@ -10263,10 +10288,10 @@ const App = (() => {
 
   const accountDateParts = (session) => {
     const opened = new Date(session.opened_at || session.created_at);
-    return {
-      date: opened.toLocaleDateString("es-CO", { day: "2-digit", month: "short", year: "numeric" }),
-      time: opened.toLocaleTimeString("es-CO", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
-    };
+    if (Number.isNaN(opened.getTime())) return { date: opened.toLocaleDateString("es-CO"), time: opened.toLocaleTimeString("es-CO") };
+    const dateFormatter = accountDateParts.dateFormatter ||= new Intl.DateTimeFormat("es-CO", { day: "2-digit", month: "short", year: "numeric" });
+    const timeFormatter = accountDateParts.timeFormatter ||= new Intl.DateTimeFormat("es-CO", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    return { date: dateFormatter.format(opened), time: timeFormatter.format(opened) };
   };
 
   const renderAccountDetail = () => {
@@ -10373,34 +10398,34 @@ const App = (() => {
         ])
       ])
     ]);
-    if (renderSignature === state.accountsRenderSignature) return;
+    if (renderSignature === state.accountsRenderSignature && box.firstElementChild) return;
     state.accountsRenderSignature = renderSignature;
-    box.innerHTML = accountSessions.length
-      ? accountSessions
-          .map((session) => {
-            const items = newestSessionItems(session);
-            const total = sessionBalance(session);
-            const suggestedTip = tipsEnabled() && items.length ? tipAmountFor(sessionTotal(session)) : 0;
-            const opened = accountDateParts(session);
-            return `
-              <article class="account-summary-card ${items.length ? "" : "is-empty"}" data-account-session="${session.id}">
-                <div class="account-summary-head"><div><span>${escapeHTML(sessionLabel(session))}</span><small>#${sessionReference(session)}</small></div><span class="account-summary-status">${items.length ? `${items.length} ${items.length === 1 ? "consumo" : "consumos"}` : "Cuenta en $0"}</span></div>
-                <div class="account-summary-total"><small>Saldo pendiente</small><strong>${money(total)}</strong></div>
-                ${sessionTotal(session) > 0 && sessionPaid(session) ? `<div class="account-abono-summary">Abonado: −${money(sessionPaid(session))} · Consumo: ${money(sessionTotal(session))}</div>` : ""}
-                ${suggestedTip ? `<div class="account-summary-tip"><span>Propina voluntaria (${state.tipSettings.percentage}%)</span><strong>${money(suggestedTip)}</strong><small>Total sugerido: ${money(total + suggestedTip)}</small></div>` : ""}
-                <div class="account-summary-meta"><span>${icon("user-round", 15)} ${escapeHTML(session.payer_name || "Por definir")}</span><span>${icon("contact", 15)} ${escapeHTML(session.assigned_waiter?.full_name || "Sin asignar")}</span><span>${icon("clock-3", 15)} ${opened.date} · ${opened.time}</span></div>
-                <div class="account-summary-actions">
-                  ${items.length ? `<button class="ghost abono-button" type="button" data-abono-session="${session.id}">${icon("hand-coins",16)} Abonar</button>` : ""}
-                  <button class="ghost" type="button" data-view-account="${session.id}">${icon("list-collapse", 16)} Ver desglose</button>
-                  ${items.length ? `<button class="primary" type="button" data-charge-session="${session.id}">${icon("badge-dollar-sign", 16)} Cobrar</button>` : `<button class="ghost danger-text" type="button" data-close-session="${session.id}">${icon("door-open", 16)} Liberar mesa</button>`}
-                </div>
-              </article>
-            `;
-          })
-          .join("")
-      : emptyState(accountSearch ? "No hay cuentas que coincidan" : "No hay cuentas abiertas", accountSearch ? "Busca por Mesa y número, o solo por el número." : "Las mesas con consumos apareceran aqui.", "receipt-text");
+    const rowRenderers = accountSessions.length
+      ? accountSessions.map((session) => () => {
+        const itemCount = (session.session_items || []).filter(item => item.status !== "cancelled").length;
+        const total = sessionBalance(session);
+        const consumption = sessionTotal(session);
+        const paid = sessionPaid(session);
+        const suggestedTip = tipsEnabled() && itemCount ? tipAmountFor(consumption) : 0;
+        const opened = accountDateParts(session);
+        return `
+          <article class="account-summary-card ${itemCount ? "" : "is-empty"}" data-account-session="${session.id}">
+            <div class="account-summary-head"><div><span>${escapeHTML(sessionLabel(session))}</span><small>#${sessionReference(session)}</small></div><span class="account-summary-status">${itemCount ? `${itemCount} ${itemCount === 1 ? "consumo" : "consumos"}` : "Cuenta en $0"}</span></div>
+            <div class="account-summary-total"><small>Saldo pendiente</small><strong>${money(total)}</strong></div>
+            ${consumption > 0 && paid ? `<div class="account-abono-summary">Abonado: −${money(paid)} · Consumo: ${money(consumption)}</div>` : ""}
+            ${suggestedTip ? `<div class="account-summary-tip"><span>Propina voluntaria (${state.tipSettings.percentage}%)</span><strong>${money(suggestedTip)}</strong><small>Total sugerido: ${money(total + suggestedTip)}</small></div>` : ""}
+            <div class="account-summary-meta"><span>${icon("user-round", 15)} ${escapeHTML(session.payer_name || "Por definir")}</span><span>${icon("contact", 15)} ${escapeHTML(session.assigned_waiter?.full_name || "Sin asignar")}</span><span>${icon("clock-3", 15)} ${opened.date} · ${opened.time}</span></div>
+            <div class="account-summary-actions">
+              ${itemCount ? `<button class="ghost abono-button" type="button" data-abono-session="${session.id}">${icon("hand-coins",16)} Abonar</button>` : ""}
+              <button class="ghost" type="button" data-view-account="${session.id}">${icon("list-collapse", 16)} Ver desglose</button>
+              ${itemCount ? `<button class="primary" type="button" data-charge-session="${session.id}">${icon("badge-dollar-sign", 16)} Cobrar</button>` : `<button class="ghost danger-text" type="button" data-close-session="${session.id}">${icon("door-open", 16)} Liberar mesa</button>`}
+            </div>
+          </article>
+        `;
+      })
+      : [() => emptyState(accountSearch ? "No hay cuentas que coincidan" : "No hay cuentas abiertas", accountSearch ? "Busca por Mesa y número, o solo por el número." : "Las mesas con consumos apareceran aqui.", "receipt-text")];
+    paintRowsProgressively(box, rowRenderers);
     if (state.activeAccountDetailId) renderAccountDetail();
-    refreshIcons();
   };
 
   const renderTips = () => {
@@ -13867,13 +13892,12 @@ const App = (() => {
       if (navLink) {
         event.preventDefault();
         const section = navLink.getAttribute("href")?.replace("#", "") || "dashboard";
-        history.replaceState(null, "", `#${section}`);
+        if (location.hash !== `#${section}`) history.replaceState(null, "", `#${section}`);
+        window.scrollTo({ top: 0, behavior: "instant" });
         showAdminSection(section);
         if (section === "users" && isBoss()) {
           void loadUsers().then(renderUsers);
         }
-        document.documentElement.scrollTop = 0;
-        document.body.scrollTop = 0;
         return;
       }
 

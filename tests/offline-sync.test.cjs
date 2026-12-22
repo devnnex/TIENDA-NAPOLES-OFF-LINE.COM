@@ -35,6 +35,7 @@ const database = {
         records.set(value.id, structuredClone(value));
         return value.id;
       }),
+      get: id => requestFor(transaction, () => structuredClone(records.get(id))),
       getAll: () => requestFor(transaction, () => [...records.values()].map((value) => structuredClone(value))),
       delete: (id) => requestFor(transaction, () => records.delete(id))
     });
@@ -86,7 +87,7 @@ const workerSource = fs.readFileSync(workerPath, "utf8");
 vm.runInContext(`${workerSource}\n;globalThis.__syncTest = {
   directSupabaseRequest, flushQueue, isQueueableRpc, isRestMutation, writesAreRelated,
   listEntries, networkFirst, normalizeStoredEntry, putEntry, queuedResponse,
-  recoverInterruptedEntries, refreshQueuedSessionItemAuth, serializeRequest,
+  recoverInterruptedEntries, refreshQueuedSessionItemAuth, refreshQueuedTableSessionAuth, serializeRequest,
   syncStatusSnapshot, verifyRestMutation, verifySettledTableSessionPatch
 };`, context, { filename: workerPath });
 
@@ -1583,6 +1584,94 @@ test('87 conserva el orden entre liberar destino vacío, mover cuenta y actualiz
   assert.equal(entries.find(entry => entry.id === move.id).status, 'pending');
   assert.equal(entries.find(entry => entry.id === items.id).status, 'pending');
   records.clear();
+});
+
+test('88 una apertura atrasada nunca traslada un consumo cobrado a otra cuenta de la misma mesa', async () => {
+  for (const kind of ['rpc', 'patch', 'during-lookup', 'during-patch']) {
+    reset();
+    const open = await api.serializeRequest(request('table_sessions', 'POST',
+      { id: 'old', table_id: 'table-3', status: 'open', payer_name: 'Anterior' }));
+    const item = await api.serializeRequest(request('session_items', 'POST',
+      [{ id: 'line', session_id: 'old', table_id: 'table-3', quantity: 1, unit_price: 500 }]));
+    const close = await api.serializeRequest(kind === 'patch'
+      ? request('table_sessions', 'PATCH', { status: 'closed' }, '?id=eq.old')
+      : request('rpc/replay_table_session_change', 'POST',
+        { auth_token: 'test', p_session_id: 'old', p_patch: { status: 'closed', total: 500 } }));
+    const closing = { ...close, createdOrder: 3 };
+    await api.putEntry({ ...open, createdOrder: 1 });
+    await api.putEntry({ ...item, createdOrder: 2 });
+    if (!kind.startsWith('during')) await api.putEntry(closing);
+    const changed = [];
+    remoteFetch = async input => {
+      const url = new URL(input.url);
+      if (input.method === 'GET') {
+        if (url.searchParams.has('table_id')) {
+          if (kind === 'during-lookup') await api.putEntry(closing);
+          return Response.json([{ id: 'new', table_id: 'table-3', status: 'open' }]);
+        }
+        return Response.json([]);
+      }
+      if (input.method === 'POST' && url.pathname.endsWith('/table_sessions')) return Response.json({}, { status: 409 });
+      if (kind === 'during-patch' && input.method === 'PATCH') {
+        await api.putEntry(closing);
+        return Response.json([{ id: 'new' }]);
+      }
+      changed.push(input.url);
+      return Response.json([{ id: 'new' }]);
+    };
+    await api.flushQueue(true);
+    const entries = await api.listEntries();
+    assert.deepEqual(changed, [], kind);
+    assert.equal(entries.find(row => row.id === item.id).payload[0].session_id, 'old');
+    assert.equal(entries.find(row => row.id === close.id).recordId, 'old');
+    assert.equal(entries.some(row => row.status === 'confirmed'), false);
+    assert.equal(entries.length, 3, 'Se conserva la cola para reintentar con la cuenta original.');
+  }
+});
+
+test('89 renovar la sesión tarde no restaura una escritura confirmada o eliminada', async () => {
+  for (const expired of ['confirmed', 'deleted', 'syncing']) {
+    reset();
+    const entry = pendingEntry({ entity: 'table_sessions', url: endpoint('table_sessions'),
+      headers: [['x-app-token', 'previous']], status: 'pending' });
+    await api.putEntry(entry);
+    remoteFetch = async () => {
+      if (expired === 'deleted') records.delete(entry.id);
+      else await api.putEntry({ ...entry, status: expired });
+      return Response.json({ id: 'staff' });
+    };
+    await api.refreshQueuedTableSessionAuth('new');
+    assert.equal(records.get(entry.id)?.status || 'deleted', expired);
+  }
+});
+
+test('90 una respuesta HTTP exitosa sin prueba del cierre correcto no libera la operación', async () => {
+  for (const session of [null, { id: 'other', status: 'closed', total: 500 },
+    { id: 'old', status: 'open', total: 500 }, { id: 'old', status: 'closed', total: 1500 },
+    { id: 'old', status: 'closed', total: 500 }]) {
+    reset();
+    const close = await api.serializeRequest(request('rpc/replay_table_session_change', 'POST',
+      { auth_token: 'staff', p_session_id: 'old', p_patch: { status: 'closed', total: 500 } }));
+    await api.putEntry(close);
+    remoteFetch = async () => Response.json({ session });
+    await api.flushQueue(true);
+    assert.equal((await api.listEntries())[0].status === 'confirmed',
+      session?.id === 'old' && session.status === 'closed' && session.total === 500);
+  }
+});
+
+test('91 una ventana cerrada no devuelve a la cola una escritura ya confirmada', async () => {
+  const original = self.clients.matchAll;
+  try {
+    self.clients.matchAll = async () => [{ postMessage() { throw new Error('window closed'); } }];
+    let writes = 0;
+    remoteFetch = async () => { writes++; return Response.json([{ id: 'line' }]); };
+    await api.putEntry(await api.serializeRequest(request('session_items', 'POST', [{ id: 'line', session_id: 'old' }])));
+    await api.flushQueue(true);
+    await api.flushQueue(true);
+    assert.equal(writes, 1);
+    assert.equal((await api.listEntries())[0].status, 'confirmed');
+  } finally { self.clients.matchAll = original; }
 });
 
 (async () => {

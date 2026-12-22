@@ -1,4 +1,4 @@
-const OFFLINE_CACHE = "tienda-napoles-offline-shell-v101";
+const OFFLINE_CACHE = "tienda-napoles-offline-shell-v102";
 const REMOTE_CACHE = "tienda-napoles-offline-remote-v7";
 const OFFLINE_DB = "tienda-napoles-offline-sync-v1";
 const OFFLINE_STORE = "entries";
@@ -66,13 +66,17 @@ const openOfflineDb = () => new Promise((resolve, reject) => {
   request.onerror = () => reject(request.error);
 });
 
-const withStore = async (mode, action) => {
+const withStore = async (mode, action, onResult) => {
   const database = await openOfflineDb();
   return new Promise((resolve, reject) => {
     const transaction = database.transaction(OFFLINE_STORE, mode);
-    const request = action(transaction.objectStore(OFFLINE_STORE));
+    const store = transaction.objectStore(OFFLINE_STORE);
+    const request = action(store);
     let result;
-    request.onsuccess = () => { result = request.result; };
+    request.onsuccess = () => {
+      try { result = onResult ? onResult(request.result, store) : request.result; }
+      catch (error) { transaction.abort(); reject(error); }
+    };
     request.onerror = () => reject(request.error);
     transaction.oncomplete = () => { database.close(); resolve(result); };
     transaction.onerror = () => { database.close(); reject(transaction.error); };
@@ -83,6 +87,19 @@ const withStore = async (mode, action) => {
 const putEntry = (entry) => withStore("readwrite", (store) => store.put(entry));
 const listEntries = async () => (await withStore("readonly", (store) => store.getAll())).map(normalizeStoredEntry);
 const removeEntry = (id) => withStore("readwrite", (store) => store.delete(id));
+
+// Mientras se valida una credencial otra conexión puede completar, eliminar
+// o reasignar el registro. Leer y condicionar la escritura en la misma transacción.
+const updateCurrentEntry = (expected, changes) => withStore("readwrite", store => store.get(expected.id), (stored, store) => {
+  if (!stored) return false;
+  const current = normalizeStoredEntry(stored);
+  if (current.status !== expected.status || current.attempts !== expected.attempts
+    || current.body !== expected.body || current.url !== expected.url
+    || current.lastAttemptAt !== expected.lastAttemptAt
+    || JSON.stringify(current.headers) !== JSON.stringify(expected.headers)) return false;
+  store.put({ ...current, ...changes });
+  return true;
+});
 
 const entryCounts = async () => (await listEntries()).reduce((counts, entry) => {
   const status = entry.status || "pending";
@@ -171,8 +188,7 @@ const refreshQueuedSessionItemAuth = async (authToken) => {
     const previousToken = headers.get("x-app-token");
     if (!previousToken || previousToken === authToken) continue;
     headers.set("x-app-token", authToken);
-    await putEntry({
-      ...entry,
+    await updateCurrentEntry(entry, {
       headers: [...headers.entries()],
       ...(entry.status === "failed" ? { status: "pending", nextAttemptAt: 0, lastError: "" } : {})
     });
@@ -213,7 +229,7 @@ const refreshQueuedTableSessionAuth = async (authToken) => {
   for (const entry of candidates) {
     const updatedHeaders = new Headers(entry.headers || []);
     updatedHeaders.set("x-app-token", authToken);
-    await putEntry({ ...entry, headers: [...updatedHeaders.entries()], status: "pending", nextAttemptAt: 0, lastError: "" });
+    await updateCurrentEntry(entry, { headers: [...updatedHeaders.entries()], status: "pending", nextAttemptAt: 0, lastError: "" });
   }
 };
 
@@ -254,10 +270,7 @@ const refreshQueuedRequestAuth = async (authToken) => {
     }), REMOTE_WRITE_TIMEOUT_MS);
     if (!response.ok || !(await response.json())?.id) return;
   } catch (_) { return; }
-  for (const candidate of candidates) {
-    // No sobrescribir una operacion que el envio de fondo ya haya confirmado.
-    const entry = (await listEntries()).find((saved) => saved.id === candidate.id);
-    if (!entry || entry.status !== candidate.status || entry.body !== candidate.body) continue;
+  for (const entry of candidates) {
     const updatedHeaders = new Headers(entry.headers || []);
     updatedHeaders.set("x-app-token", authToken);
     updatedHeaders.delete("content-length");
@@ -268,7 +281,7 @@ const refreshQueuedRequestAuth = async (authToken) => {
       payload = { ...payload, [payload.auth_token ? "auth_token" : "p_auth_token"]: authToken };
       body = JSON.stringify(payload);
     }
-    await putEntry({ ...entry, headers: [...updatedHeaders.entries()], body, payload,
+    await updateCurrentEntry(entry, { headers: [...updatedHeaders.entries()], body, payload,
       status: "pending", nextAttemptAt: 0, lastError: "" });
   }
 };
@@ -512,8 +525,12 @@ const retryFailedStaffEntries = async () => {
 };
 
 const notifyClients = async (type, payload = {}) => {
-  const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-  windows.forEach((client) => client.postMessage({ type, ...payload }));
+  // Una ventana puede cerrar entre la confirmación y el aviso. Su ausencia
+  // no debe convertir una escritura ya aceptada en otro envío.
+  const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true }).catch(() => []);
+  for (const client of windows) {
+    try { client.postMessage({ type, ...payload }); } catch (_) { /* Se actualizará al volver a abrir. */ }
+  }
 };
 
 const replaceSessionReference = (value, previousId, nextId) => {
@@ -527,36 +544,52 @@ const replaceSessionReference = (value, previousId, nextId) => {
   ]));
 };
 
-const remapQueuedSessionReferences = async (previousId, nextId, currentEntryId) => {
-  const entries = await listEntries();
-  for (const stored of entries) {
-    if (stored.id === currentEntryId || stored.status === "confirmed") continue;
-    const entry = normalizeStoredEntry(stored);
-    const payload = replaceSessionReference(entry.payload, previousId, nextId);
-    const url = new URL(entry.url);
-    ["id", "session_id"].forEach((key) => {
-      if (url.searchParams.get(key) === `eq.${previousId}`) url.searchParams.set(key, `eq.${nextId}`);
+// Una cuenta ya cobrada no puede asociarse a la siguiente ocupación de la mesa.
+const hasSessionClosure = (entries, previousId, nextId) => {
+  const ids = new Set([previousId, nextId]);
+  return archiveReadConfig?.invoices?.some(row => ids.has(String(row.sessionId)))
+    || entries.some(entry => {
+      if (entry.entity === "rpc:replay_table_session_change") {
+        return entry.payload?.p_patch?.status === "closed" && ids.has(String(entry.payload.p_session_id));
+      }
+      return entry.entity === "table_sessions" && entry.payload?.status === "closed"
+        && entry.recordIds?.some(id => ids.has(String(id)));
     });
-    const remapsOwnId = ["table_sessions", "rpc:replay_table_session_change"].includes(entry.entity) && String(entry.recordId || "") === previousId;
-    const recordIds = remapsOwnId
-      ? (entry.recordIds || []).map((id) => String(id) === previousId ? nextId : id)
-      : entry.recordIds;
-    const changed = JSON.stringify(payload) !== JSON.stringify(entry.payload)
-      || url.href !== entry.url || remapsOwnId;
-    if (!changed) continue;
-    await putEntry({
-      ...entry,
-      payload,
-      body: entry.body ? JSON.stringify(payload) : entry.body,
-      url: url.href,
-      recordId: remapsOwnId ? nextId : entry.recordId,
-      recordIds,
-      status: "pending",
-      nextAttemptAt: 0,
-      lastError: ""
-    });
-  }
 };
+
+// Si entra un cierre durante la consulta remota, no mover ninguna parte del lote.
+const remapQueuedSessionReferences = (previousId, nextId, currentEntryId) =>
+  withStore("readwrite", store => store.getAll(), (rows, store) => {
+    const entries = rows.map(normalizeStoredEntry);
+    if (hasSessionClosure(entries, previousId, nextId)) return false;
+    for (const entry of entries) {
+      if (entry.id === currentEntryId || entry.status === "confirmed") continue;
+      const payload = replaceSessionReference(entry.payload, previousId, nextId);
+      const url = new URL(entry.url);
+      ["id", "session_id"].forEach((key) => {
+        if (url.searchParams.get(key) === `eq.${previousId}`) url.searchParams.set(key, `eq.${nextId}`);
+      });
+      const remapsOwnId = ["table_sessions", "rpc:replay_table_session_change"].includes(entry.entity) && String(entry.recordId || "") === previousId;
+      const recordIds = remapsOwnId
+        ? (entry.recordIds || []).map((id) => String(id) === previousId ? nextId : id)
+        : entry.recordIds;
+      const changed = JSON.stringify(payload) !== JSON.stringify(entry.payload)
+        || url.href !== entry.url || remapsOwnId;
+      if (!changed) continue;
+      store.put({
+        ...entry,
+        payload,
+        body: entry.body ? JSON.stringify(payload) : entry.body,
+        url: url.href,
+        recordId: remapsOwnId ? nextId : entry.recordId,
+        recordIds,
+        status: "pending",
+        nextAttemptAt: 0,
+        lastError: ""
+      });
+    }
+    return true;
+  });
 
 const resolveOpenSessionConflict = async (entry) => {
   if (entry.entity !== "table_sessions" || entry.method !== "POST" || Array.isArray(entry.payload)) return null;
@@ -579,7 +612,9 @@ const resolveOpenSessionConflict = async (entry) => {
     const rows = await lookup.json();
     const remoteSession = Array.isArray(rows) ? rows[0] : rows;
     const remoteSessionId = String(remoteSession?.id || "");
-    if (!remoteSessionId) return null;
+    if (!remoteSessionId || remoteSessionId === localSessionId || remoteSession.status !== "open"
+      || String(remoteSession.table_id) !== tableId
+      || hasSessionClosure(await listEntries(), localSessionId, remoteSessionId)) return null;
 
     const updatePayload = Object.fromEntries(Object.entries(entry.payload || {})
       .filter(([key]) => !["id", "table_id", "status", "created_at", "updated_at", "opened_at"].includes(key)));
@@ -587,6 +622,7 @@ const resolveOpenSessionConflict = async (entry) => {
       const updateUrl = new URL(entry.url);
       updateUrl.search = "";
       updateUrl.searchParams.set("id", `eq.${remoteSessionId}`);
+      updateUrl.searchParams.set("status", "eq.open");
       updateUrl.searchParams.set("select", "id");
       const updateHeaders = new Headers(entry.headers);
       updateHeaders.set("Content-Type", "application/json");
@@ -602,7 +638,7 @@ const resolveOpenSessionConflict = async (entry) => {
       if (!(Array.isArray(updatedRows) ? updatedRows : [updatedRows]).some((row) => String(row?.id || "") === remoteSessionId)) return null;
     }
 
-    await remapQueuedSessionReferences(localSessionId, remoteSessionId, entry.id);
+    if (!await remapQueuedSessionReferences(localSessionId, remoteSessionId, entry.id)) return null;
     await notifyClients("OFFLINE_SESSION_REMAPPED", {
       previousId: localSessionId,
       sessionId: remoteSessionId,
@@ -977,8 +1013,7 @@ const reconcileTableSessionConflicts = async (authToken, force = false) => {
     if (previousToken !== authToken) continue;
     if (!force && Number(entry.nextReconcileAt || 0) > now) continue;
     if (await verifySettledTableSessionPatch(entry)) {
-      if ((await listEntries()).find((saved) => saved.id === entry.id)?.status !== "conflict") continue;
-      await putEntry({ ...entry, status: "confirmed", confirmedAt: new Date().toISOString(), lastError: "", reconciledAs: "already_closed_or_removed" });
+      if (!await updateCurrentEntry(entry, { status: "confirmed", confirmedAt: new Date().toISOString(), lastError: "", reconciledAs: "already_closed_or_removed" })) continue;
       scheduleConfirmedCleanup();
       confirmedAny = true;
     } else {
@@ -990,8 +1025,7 @@ const reconcileTableSessionConflicts = async (authToken, force = false) => {
       const rows = authority ? (authority.session ? [authority.session] : [])
         : staff ? await readStaffRows(entry, staff.headers, "table_sessions", [entry.recordId]).catch(() => null) : null;
       const replay = rows?.length === 1 && rows[0].id === entry.recordId && rows[0].status === "open";
-      if ((await listEntries()).find((saved) => saved.id === entry.id)?.status !== "conflict") continue;
-      await putEntry({ ...entry, ...(replay ? { status: "pending", nextAttemptAt: 0 } : {}), nextReconcileAt: now + 30_000 });
+      await updateCurrentEntry(entry, { ...(replay ? { status: "pending", nextAttemptAt: 0 } : {}), nextReconcileAt: now + 30_000 });
     }
   }
   return confirmedAny;
@@ -1043,8 +1077,21 @@ const writesAreRelated = (left, right) => {
   return [...a.refs].some((ref) => b.refs.has(ref));
 };
 
+const confirmsQueuedClosure = async (entry, response) => {
+  const result = await response.clone().json().catch(() => null);
+  const saved = result?.session;
+  const patch = entry.payload.p_patch;
+  if (!saved?.id || saved.id !== entry.payload.p_session_id || saved.status !== "closed") return false;
+  if (patch.closed_at && Date.parse(patch.closed_at) !== Date.parse(saved.closed_at)) return false;
+  return ["subtotal", "discount", "tax", "service_fee", "total"].every(field =>
+    !(field in patch) || (saved[field] != null && Number(saved[field]) === Number(patch[field])));
+};
+
 const confirmMutationResponse = async (entry, response) => {
         let confirmed = response.ok;
+        if (confirmed && entry.entity === "rpc:replay_table_session_change" && entry.payload?.p_patch?.status === "closed") {
+          confirmed = await confirmsQueuedClosure(entry, response);
+        }
         let reconciledSessionPatch = false;
         let reconciledAs = "";
         // PostgREST puede responder 200 a un PATCH/DELETE cuyo filtro no
@@ -1114,7 +1161,10 @@ const flushQueue = (force = false) => {
       if (!entry) break;
       attempted.add(entry.id);
       const startedAt = performance.now();
-      await putEntry({ ...entry, status: "syncing", lastAttemptAt: new Date().toISOString() });
+      if (!await updateCurrentEntry(entry, { status: "syncing", lastAttemptAt: new Date().toISOString() })) {
+        attempted.delete(entry.id);
+        continue;
+      }
       syncLog("sending", { operationId: entry.operationId, destination: "supabase", entity: entry.entity, method: entry.method, attempts: entry.attempts });
       try {
         const queuedRequest = new Request(entry.url, {
@@ -1135,7 +1185,9 @@ const flushQueue = (force = false) => {
           syncLog("success", { operationId: entry.operationId, destination: "supabase", entity: entry.entity, attempts: entry.attempts, durationMs: Math.round(performance.now() - startedAt) });
           continue;
         }
-        let message = `${response.status} ${response.statusText}`.trim();
+        let message = response.ok && entry.entity === "rpc:replay_table_session_change"
+          ? "El servidor no confirmó el identificador, la fecha o los importes del cierre."
+          : `${response.status} ${response.statusText}`.trim();
         try {
           const detail = await response.clone().json();
           const reason = [detail?.code, detail?.message, detail?.details, detail?.hint]

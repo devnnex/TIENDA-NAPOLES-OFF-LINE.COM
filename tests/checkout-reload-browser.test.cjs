@@ -3,7 +3,7 @@ const fs = require('node:fs'), path = require('node:path'), http = require('node
 const { chromium } = require('playwright-core');
 const root = path.resolve(__dirname, '..');
 const code = fs.readFileSync(path.join(root, 'app.js'), 'utf8')
-  .replace('  return { init };', '  return { init, state, commitCheckout, mergeOptimisticSessions, hydrateDurableKey, persistDurableJson, loadInventoryStore };')
+  .replace('  return { init };', '  return { init, state, commitCheckout, mergeOptimisticSessions, receiveCheckoutClosures, hydrateDurableKey, persistDurableJson, loadInventoryStore };')
   .replace('document.addEventListener("DOMContentLoaded", App.init);', 'window.checkoutApi = App;');
 
 test('IndexedDB real conserva el cierre tras recargar y al abrir otra ventana de la app', async () => {
@@ -23,6 +23,21 @@ test('IndexedDB real conserva el cierre tras recargar y al abrir otra ventana de
       await page.goto(url);
       await page.addScriptTag({ path: path.join(root, 'sales-shift.js') });
       await page.addScriptTag({ content: code });
+      const peer = await context.newPage();
+      peer.on('pageerror', error => errors.push(error.message));
+      await peer.goto(url);
+      const admin = fs.readFileSync(path.join(root, 'admin.html'), 'utf8');
+      await peer.setContent(admin.replace(/<script\b[^>]*>[\s\S]*?<\/script>|<link\b[^>]*>/gi, ''));
+      await peer.addScriptTag({ path: path.join(root, 'sales-shift.js') });
+      await peer.addScriptTag({ content: code });
+      await peer.evaluate(() => {
+        const paid = { id: 'account-3', status: 'open', table_id: 'table-3',
+          session_items: [{ id: 'line-3', item_name: 'Agua', quantity: 2, unit_price: 100, status: 'served' }] };
+        Object.assign(checkoutApi.state, { currentUser: { id: 'cashier' }, page: 'admin', business: {},
+          sessions: [paid, { ...paid, id: 'next-account' }], requests: [], activeAdminSection: 'service' });
+        checkoutApi.state.optimisticSessionStates.set(paid.id, { mode: 'upsert', session: paid });
+        window.addEventListener('storage', checkoutApi.receiveCheckoutClosures);
+      });
       await page.evaluate(async () => {
         const session = { id: 'account-3', table_id: 'table-3', status: 'open', session_payments: [],
           session_items: [{ id: 'line-3', item_name: 'Agua', quantity: 2, unit_price: 100, status: 'served' }] };
@@ -33,6 +48,9 @@ test('IndexedDB real conserva el cierre tras recargar y al abrir otra ventana de
         if (!await checkoutApi.commitCheckout({ session, invoice, paid: 0, stage: 'closed' })) throw Error('checkout failed');
         if (state.sessions.length) throw Error('account remains open');
       });
+      await peer.waitForFunction(() => checkoutApi.state.sessions.length === 1, null, { timeout: 5000 });
+      assert.deepEqual(await peer.evaluate(() => checkoutApi.state.sessions.map(row => row.id)), ['next-account']);
+      await peer.close();
       for (const reopen of ['reload', 'new-window']) {
         const current = reopen === 'reload' ? page : await context.newPage();
         if (reopen === 'reload') await current.reload(); else await current.goto(url);

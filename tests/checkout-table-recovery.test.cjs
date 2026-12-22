@@ -423,3 +423,66 @@ test('un cierre rechazado no restaura el snapshot antiguo de otras cuentas', asy
   assert.equal(h.state.sessions.some(row => row.id === 'account-3'), true);
   assert.equal(h.state.sessions.some(row => row.id === one.id), true);
 });
+
+test('una lectura parcial de líneas ya cobradas no reabre ni vuelve a cerrar la cuenta', async () => {
+  const paid = account();
+  paid.session_items[0].quantity = 1;
+  paid.session_items.push({ ...paid.session_items[0], id: 'line-2' });
+  const partial = clone(paid);
+  partial.session_items.pop();
+  const h = harness({ sessions: [partial], invoices: [invoice(paid)] });
+  h.state.checkoutClosures[paid.id] = { signature: h.api.signature(paid) };
+  const next = account('3', 'new-session');
+  for (let i = 0; i < 8; i++) {
+    h.state.sessions = h.api.merge([partial, next]);
+    assert.deepEqual(clone(h.state.sessions).map(row => row.id), [next.id]);
+    await h.api.recover();
+  }
+  assert.equal(h.events.filter(event => event.startsWith('close')).length, 0);
+  assert.equal(h.remote.get(paid.id).status, 'open');
+  assert.equal(h.jobs.length, 0);
+  assert.equal(h.state.checkoutReconciliationCandidates.size, 0);
+  for (const change of [{ quantity: 2 }, { id: 'new-id' }, { unit_price: 110 }, { menu_item_id: 'new-product' }]) {
+    const changed = clone(partial);
+    Object.assign(changed.session_items[0], change);
+    assert.equal(h.api.merge([changed]).length, 1, JSON.stringify(change));
+  }
+  partial.session_payments = [{ id: 'new-payment', amount: 20 }];
+  assert.equal(h.api.merge([partial]).length, 1);
+});
+
+test('un cierre de otra ventana limpia la copia abierta y su actualización optimista', async () => {
+  const old = account(), next = account('3', 'other-session');
+  const h = harness({ sessions: [old, next], invoices: [invoice(old)] });
+  h.state.optimisticSessionStates.set(old.id, { mode: 'upsert', session: old, expectedItems: old.session_items });
+  await h.api.persist('napoles_checkout_closures_v1', { [old.id]: { signature: h.api.signature(old) } });
+  await h.api.recover();
+  assert.deepEqual(clone(h.state.sessions).map(row => row.id), [next.id]);
+  assert.equal(h.state.optimisticSessionStates.has(old.id), false);
+  assert.equal(h.events.some(event => event.startsWith('close')), false);
+  assert.equal(h.jobs.length, 0);
+});
+
+test('la misma cuenta con una línea desconocida del mismo valor exige revisión tras un cierre', async () => {
+  const old = account(), changed = clone(old);
+  changed.session_items[0].id = 'new-line';
+  const h = harness({ sessions: [changed], invoices: [invoice(old)] });
+  h.state.checkoutClosures[old.id] = { signature: h.api.signature(old) };
+  h.state.sessions = h.api.merge([changed]);
+  await h.api.recover();
+  assert.equal(h.state.sessions.length, 1);
+  assert.equal(h.remote.get(old.id).status, 'open');
+  await h.pay(old.id);
+  assert.equal(h.remote.get(old.id).status, 'open');
+  assert.equal(h.jobs.length, 0);
+});
+
+test('un cierre sin factura disponible bloquea un segundo cobro tras depurar el historial', async () => {
+  const old = account(), h = harness({ sessions: [old] });
+  h.state.checkoutClosures[old.id] = { signature: h.api.signature(old) };
+  await h.pay(old.id);
+  assert.equal(h.state.sessions.length, 0);
+  assert.equal(h.jobs.length, 0);
+  assert.equal(h.state.invoiceHistory.length, 0);
+  assert.ok(h.messages.some(row => row[2] === 'checkout-already-closed'));
+});

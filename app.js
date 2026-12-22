@@ -765,16 +765,26 @@ const App = (() => {
       if (input.dataset.currencyBound === "true") return;
       input.dataset.currencyBound = "true";
       setCurrencyInputValue(input, input.value);
+      // select() también puede enfocar. Al salir o escribir se cancela la selección anterior.
+      let pendingSelection;
+      const cancelSelection = () => window.clearTimeout(pendingSelection);
       input.addEventListener("input", () => {
+        cancelSelection();
         input.value = formattedCurrencyInput(input.value, { allowEmpty: true });
         input.dataset.rawValue = String(currencyInputNumber(input));
         const end = input.value.length;
         input.setSelectionRange?.(end, end);
       });
       input.addEventListener("focus", () => {
-        window.setTimeout(() => input.select(), 0);
+        cancelSelection();
+        pendingSelection = window.setTimeout(() => {
+          if (input.isConnected && document.activeElement === input) input.select();
+        }, 0);
       });
-      input.addEventListener("blur", () => setCurrencyInputValue(input, input.value));
+      input.addEventListener("blur", () => {
+        cancelSelection();
+        setCurrencyInputValue(input, input.value);
+      });
     });
   };
 
@@ -1123,7 +1133,8 @@ const App = (() => {
     }
     if (section === "accounts") renderAccounts();
     if (section === "tips") renderTips();
-    if (section === "service") void openPermanentIndividualSale();
+    // Una sincronización puede refrescar esta sección mientras el cajero escribe.
+    if (section === "service" && !$("#paymentDialog")?.open && !$("#consumptionDialog")?.open) void openPermanentIndividualSale();
     if (section === "menu") {
       renderMenuManager();
       renderTableManager();
@@ -5031,32 +5042,47 @@ const App = (() => {
     return [...byId.values()];
   };
 
-  const rememberOptimisticSessionItems = (session, items, expectedSession) => {
+  const rememberOptimisticSessionItems = (session, items, expectedSession, registered = false) => {
+    // El cierre puede haber terminado mientras se guardaba la selección.
+    if (!session) return;
     const previous = state.optimisticSessionStates.get(session.id);
+    const savingIds = new Set(previous?.savingIds || []);
+    for (const item of items) {
+      if (registered) savingIds.delete(item.id);
+      else savingIds.add(item.id);
+    }
     const expectedItems = previous?.expectedItems || (previous?.expectedItem ? [previous.expectedItem] : []);
     state.optimisticSessionStates.set(session.id, {
       mode: "upsert",
       session,
+      savingIds,
+      registeredAt: registered && !savingIds.size ? Date.now() : 0,
       expectedItems: mergeSessionItems(expectedItems, items),
       expectedSession: expectedSession === undefined ? previous?.expectedSession : expectedSession
     });
   };
 
-  const mergeOptimisticSessions = (serverSessions = [], { readStartedAt = 0 } = {}) => {
+  const mergeOptimisticSessions = (serverSessions = [], { readStartedAt = 0, pendingSessionIds } = {}) => {
     const merged = new Map(serverSessions.map((session) => [session.id, { ...session, session_items: mergeSessionItems(session.session_items) }]));
-    state.checkoutReconciliationCandidates ||= new Map();
+    // Los candidatos pertenecen a esta lectura. Una cuenta retirada no debe
+    // sobrevivir en la cola de recuperación de una lectura anterior.
+    state.checkoutReconciliationCandidates = new Map();
     const invoicedSessionIds = new Set((state.invoiceHistory || []).map(invoice => String(invoice.sessionId)));
     serverSessions.forEach(session => {
-      if (invoicedSessionIds.has(String(session.id))) {
+      if (!state.checkoutClosures?.[session.id] && session.status !== "closed" && invoicedSessionIds.has(String(session.id))) {
         state.checkoutReconciliationCandidates.set(String(session.id), session);
       }
     });
     state.optimisticSessionStates.forEach((overlay, sessionId) => {
       const now = Date.now();
       const serverSession = merged.get(sessionId);
+      const receipt = state.checkoutClosures?.[sessionId];
+      if (receipt && overlay.mode === "upsert" && checkoutReceiptCovers(receipt, overlay.session)) {
+        state.optimisticSessionStates.delete(sessionId);
+        return;
+      }
       if (overlay.mode === "remove") {
-        const receipt = state.checkoutClosures?.[sessionId];
-        if (serverSession && receipt && receipt.signature !== checkoutSessionSignature(serverSession)) {
+        if (serverSession && receipt && !checkoutReceiptCovers(receipt, serverSession)) {
           state.optimisticSessionStates.delete(sessionId);
           return;
         }
@@ -5064,6 +5090,14 @@ const App = (() => {
         if (!serverSession && Date.now() >= Number(overlay.retainUntil || 0)) {
           state.optimisticSessionStates.delete(sessionId);
         }
+        return;
+      }
+      // Una escritura aceptada localmente puede terminar en el worker sin
+      // que el navegador vea las filas confirmadas. Solo ceder a una lectura
+      // posterior que comprobó la cola antes y después de consultar al servidor.
+      if (!overlay.localOnly && overlay.registeredAt && readStartedAt > overlay.registeredAt
+        && pendingSessionIds && !pendingSessionIds.has(sessionId)) {
+        state.optimisticSessionStates.delete(sessionId);
         return;
       }
       const expectedItems = overlay.expectedItems || (overlay.expectedItem ? [overlay.expectedItem] : []);
@@ -5115,11 +5149,13 @@ const App = (() => {
         merged.set(id, { ...session, session_payments: [] });
       }
     });
-    // Rebuild the removal from the durable checkout receipt after reload/PWA restart.
-    // A different account on the same table, or changed consumption, remains visible.
-    Object.entries(state.checkoutClosures || {}).forEach(([id, receipt]) => {
-      const session = merged.get(id);
-      if (session && receipt.signature === checkoutSessionSignature(session)) merged.delete(id);
+    // Consultar solo las cuentas actuales, aunque haya años de cierres guardados.
+    merged.forEach((session, id) => {
+      const receipt = state.checkoutClosures?.[id];
+      if (session.status === "closed" || (receipt && checkoutReceiptCovers(receipt, session))) {
+        merged.delete(id);
+        state.optimisticSessionStates.delete(id);
+      }
     });
     return Array.from(merged.values());
   };
@@ -5129,6 +5165,8 @@ const App = (() => {
     const toId = String(sessionId || "");
     if (!fromId || !toId || fromId === toId) return false;
     const overlay = state.optimisticSessionStates.get(fromId);
+    if (overlay?.mode === "remove" || state.checkoutClosures?.[fromId] || state.checkoutClosures?.[toId]
+      || state.optimisticSessionStates.get(toId)?.mode === "remove") return false;
     const localSession = overlay?.session || state.sessions.find((entry) => String(entry.id) === fromId);
     const remoteSession = state.sessions.find((entry) => String(entry.id) === toId);
     if (!localSession && !overlay) return false;
@@ -5566,14 +5604,17 @@ const App = (() => {
     if (!pending.length) return { safe: true, sessionIds, requestIds, closedIds };
     for (const entry of pending) {
       const ids = entry.recordIds || [];
+      // Un rechazo con consumos nuevos requiere revisión. El comprobante
+      // duradero sigue filtrando las líneas cubiertas por el cobro original.
+      const closing = entry.sessionStatus === "closed" && !["failed", "conflict"].includes(entry.status);
       if (entry.entity === "rpc:replay_table_session_change") {
         if (!entry.sessionIds?.length) return { safe:false,sessionIds,requestIds,closedIds };
-        for (const id of entry.sessionIds) { sessionIds.add(id); if (entry.sessionStatus === "closed") closedIds.add(id); }
+        for (const id of entry.sessionIds) { sessionIds.add(id); if (closing) closedIds.add(id); }
       } else if (entry.entity === "table_sessions") {
         if (!ids.length) return { safe: false, sessionIds, requestIds, closedIds };
         for (const id of ids) {
           sessionIds.add(id);
-          if (entry.sessionStatus === "closed") closedIds.add(id);
+          if (closing) closedIds.add(id);
         }
       } else if (["session_items","rpc:record_session_payment"].includes(entry.entity)) {
         const parents = new Set(entry.sessionIds || []);
@@ -5607,7 +5648,9 @@ const App = (() => {
       return result;
     };
     (cached?.sessions || []).filter((local) => scope.sessionIds.has(local.id) && !scope.closedIds.has(local.id)).forEach((local) => {
-      const entries = (scope.records || []).filter((entry) => relevant(entry,local.id,local));
+      const related = (scope.records || []).filter((entry) => relevant(entry,local.id,local));
+      const entries = related.filter(entry => entry.sessionStatus !== "closed");
+      if (related.length && !entries.length) return;
       if (!sessions.has(local.id) || !entries.length || entries.some((entry) => !Array.isArray(entry.changedFields))) { sessions.set(local.id,local); return; }
       let merged = { ...sessions.get(local.id) };
       entries.forEach((entry) => {
@@ -5702,7 +5745,7 @@ const App = (() => {
     const readScope = state.authToken || "";
     let cachedSnapshot = readOfflineAdminSnapshot();
     const retainCachedSnapshot = () => {
-      if (cachedSnapshot && !state.sessions.length && !state.requests.length) {
+      if (cachedSnapshot && !state.adminSnapshotSignature && !state.sessions.length && !state.requests.length) {
         const completed = rememberCompletedAdminRequests();
         state.requests = mergeOptimisticRequests((cachedSnapshot.requests || []).filter((request) => request.status !== "pending" || !completed.has(request.id)));
         state.sessions = mergeOptimisticSessions(cachedSnapshot.sessions || []);
@@ -5777,9 +5820,12 @@ const App = (() => {
     const requests = mergeOptimisticRequests(merged);
     const inFlightPending = merged.filter((request) => request.status === "pending" && state.optimisticRequestStates.has(request.id));
     persistPendingAdminRequests([...requests, ...inFlightPending]);
-    const sessions = mergeOptimisticSessions(snapshot.sessions || [], { readStartedAt });
+    const sessions = mergeOptimisticSessions(snapshot.sessions || [], { readStartedAt, pendingSessionIds: pendingScope.sessionIds });
     const signature = JSON.stringify([requests,sessions]);
-    if (signature === state.adminSnapshotSignature) return false;
+    // Una edición local o un aviso de otra ventana puede haber cambiado la
+    // lista tras la última lectura, aunque el servidor repita la misma respuesta.
+    if (signature === state.adminSnapshotSignature && state.sessions === state.lastAppliedAdminSessions) return false;
+    state.lastAppliedAdminSessions = sessions;
     state.adminSnapshotSignature = signature;
     state.requests = requests;
     state.sessions = sessions;
@@ -6049,7 +6095,8 @@ const App = (() => {
     form.reset(); form.session_id.value = session.id;
     $("#abonoTitle").textContent = "Abonar a " + sessionLabel(session);
     $("#abonoBalance").textContent = "Saldo pendiente: " + money(sessionBalance(session));
-    dialog.showModal(); setTimeout(() => form.amount.focus(), 0);
+    dialog.showModal();
+    form.amount.focus({ preventScroll: true });
   };
   const recordAbono = async (form) => {
     if (form.dataset.saving === "1") return;
@@ -6785,7 +6832,7 @@ const App = (() => {
     if (scanner) scanner.hidden = !acceptsBarcode;
     if (acceptsBarcode) {
       $("#barcodeSaleStatus").textContent = "Escanea un producto para agregarlo a esta venta.";
-      window.setTimeout(() => $("#barcodeSaleInput")?.focus({ preventScroll: true }), 0);
+      $("#barcodeSaleInput")?.focus({ preventScroll: true });
     }
   };
 
@@ -8307,7 +8354,7 @@ const App = (() => {
     renderPurchaseHistory();
     if (!dialog.open) dialog.showModal();
     refreshIcons();
-    window.requestAnimationFrame(() => $("#purchaseSearch")?.focus({ preventScroll: true }));
+    $("#purchaseSearch")?.focus({ preventScroll: true });
     if (navigator.onLine && isAppsScriptConfigured() && state.currentUser) {
       await loadInventoryMovements();
       renderPurchaseProductOptions();
@@ -8430,7 +8477,7 @@ const App = (() => {
     renderInventoryLiveCalculation();
     if (open) {
       $("#inventoryDialog")?.showModal();
-      window.setTimeout(() => (form.barcode || form.product_name).focus({ preventScroll: true }), 0);
+      (form.barcode || form.product_name).focus({ preventScroll: true });
     }
   };
 
@@ -8454,7 +8501,7 @@ const App = (() => {
     $("#inventoryFormTitle") && ($("#inventoryFormTitle").textContent = `Editar ${item.name}`);
     renderInventoryLiveCalculation();
     $("#inventoryDialog")?.showModal();
-    window.setTimeout(() => form.product_name.focus({ preventScroll: true }), 0);
+    form.product_name.focus({ preventScroll: true });
   };
 
   const saveInventoryProduct = async (form) => {
@@ -8596,7 +8643,7 @@ const App = (() => {
     $("#inventoryAdjustCurrent").textContent = `Existencia actual: ${current.stock.toLocaleString("es-CO", { maximumFractionDigits: 2 })} ${current.unit}${current.stock === 1 ? "" : "s"}.`;
     renderInventoryAdjustmentPreview();
     $("#inventoryAdjustDialog")?.showModal();
-    window.setTimeout(() => form.quantity.select(), 0);
+    form.quantity.select();
     refreshIcons();
   };
 
@@ -11670,6 +11717,46 @@ const App = (() => {
     .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
   const checkoutSessionSignature = session => JSON.stringify([String(session.id),
     checkoutLinesSignature(session.session_items), Number(sessionTotals(session).total), Number(sessionPaid(session))]);
+  // Una lectura atrasada puede contener solo parte de las líneas ya cobradas.
+  // Se exige el mismo UUID de cuenta, los mismos abonos y cada línea íntegra.
+  // Un producto nuevo, incluso por el mismo importe, requiere revisión.
+  const checkoutReceiptCovers = (receipt, session) => {
+    if (!receipt?.signature || !session || !Array.isArray(session.session_items)) return false;
+    const signature = checkoutSessionSignature(session);
+    if (receipt.signature === signature) return true;
+    try {
+      const [id, lines, total, paid] = JSON.parse(receipt.signature);
+      const [currentId, currentLines, currentTotal, currentPaid] = JSON.parse(signature);
+      if (id !== currentId || paid !== currentPaid || !Number.isFinite(total) || currentTotal > total) return false;
+      const billed = JSON.parse(lines), current = JSON.parse(currentLines);
+      if (!Array.isArray(billed) || !current.length || current.length >= billed.length) return false;
+      const byId = new Map(billed.map(line => [line[0], JSON.stringify(line)]));
+      return byId.size === billed.length && current.every(line =>
+        line[0] && byId.get(line[0]) === JSON.stringify(line) && byId.delete(line[0]));
+    } catch (_) { return false; }
+  };
+
+  const removeCoveredCheckouts = () => {
+    const remaining = state.sessions.filter(session => {
+      const receipt = state.checkoutClosures?.[session.id];
+      if (!receipt || !checkoutReceiptCovers(receipt, session)) return true;
+      state.optimisticSessionStates?.delete(session.id);
+      state.checkoutReconciliationCandidates?.delete(String(session.id));
+      return false;
+    });
+    if (remaining.length === state.sessions.length) return false;
+    state.sessions = remaining;
+    state.adminSnapshotSignature = "";
+    return true;
+  };
+
+  const receiveCheckoutClosures = event => {
+    if (event.key !== CHECKOUT_CLOSURES_KEY || !event.newValue || !state.currentUser) return;
+    // Leer la copia vigente en vez del valor de un evento que pudo llegar tarde.
+    state.checkoutClosures = readLocalJson(CHECKOUT_CLOSURES_KEY, state.checkoutClosures || {});
+    if (removeCoveredCheckouts()) renderAdminLive();
+  };
+
   // Compare the billed products/quantities/prices, independent of row IDs or
   // how the sales report groups its lines. Older receipts omit prepayment metadata.
   const checkoutBilledLinesSignature = (items = [], byProductId = true) => {
@@ -11711,8 +11798,12 @@ const App = (() => {
     // A durable closure already confirmed this exact account. Stale snapshots
     // must neither reopen it nor trigger another remote verification or charge.
     const receipt = state.checkoutClosures?.[session.id];
-    if (receipt?.signature === checkoutSessionSignature(session)) {
-      state.sessions = state.sessions.filter(row => String(row.id) !== String(session.id));
+    if (receipt) {
+      if (!checkoutReceiptCovers(receipt, session)) {
+        if (!silent) toast("Esta cuenta ya tiene un cierre y el consumo cambió. Revisa la factura antes de continuar.", "error", "checkout-receipt-mismatch:" + session.id);
+        return false;
+      }
+      removeCoveredCheckouts();
       state.checkoutReconciliationCandidates?.delete(String(session.id));
       return true;
     }
@@ -11869,6 +11960,7 @@ const App = (() => {
         state.inventoryMeta = readLocalJson(INVENTORY_STORAGE_KEY, state.inventoryMeta);
         state.inventoryMovements = readLocalJson(INVENTORY_MOVEMENTS_STORAGE_KEY, state.inventoryMovements);
         state.checkoutClosures = readLocalJson(CHECKOUT_CLOSURES_KEY, state.checkoutClosures || {});
+        const removed = removeCoveredCheckouts();
         const intents = Object.values(readLocalJson(CHECKOUT_INTENTS_KEY, {}));
         for (const intent of intents) {
           if (checkoutSubmissionBusy) break;
@@ -11879,14 +11971,22 @@ const App = (() => {
         const candidates = new Map(state.checkoutReconciliationCandidates || []);
         state.sessions.forEach(session => candidates.set(String(session.id), session));
         state.checkoutReconciliationAttempts ||= new Map();
+        for (const id of state.checkoutReconciliationAttempts.keys()) {
+          if (!candidates.has(id)) state.checkoutReconciliationAttempts.delete(id);
+        }
+        const invoicesBySession = new Map();
+        for (const row of state.invoiceHistory) {
+          const id = String(row.sessionId);
+          if (candidates.has(id) && !invoicesBySession.has(id)) invoicesBySession.set(id, row);
+        }
         for (const [id, session] of candidates) {
           if (checkoutSubmissionBusy) break;
-          const invoice = state.invoiceHistory.find(row => String(row.sessionId) === id);
-          if (!invoice || !checkoutInvoiceMatches(invoice, session)) continue;
-          if (state.checkoutClosures?.[id]?.signature === checkoutSessionSignature(session)) {
+          if (state.checkoutClosures?.[id]) {
             state.checkoutReconciliationCandidates?.delete(id);
             continue;
           }
+          const invoice = invoicesBySession.get(id);
+          if (!invoice || !checkoutInvoiceMatches(invoice, session)) continue;
           if (Date.now() - (state.checkoutReconciliationAttempts.get(id) || 0) < 30_000) continue;
           state.checkoutReconciliationAttempts.set(id, Date.now());
           if (await reconcileRecordedCheckout(invoice, session, { silent: true })) {
@@ -11894,7 +11994,8 @@ const App = (() => {
             repaired = true;
           }
         }
-        if (intents.length || repaired) { renderAdminLive(); void flushAppsScriptOutbox(); }
+        if (removed || intents.length || repaired) renderAdminLive();
+        if (intents.length || repaired) void flushAppsScriptOutbox();
         return true;
       });
     } catch (error) {
@@ -12008,6 +12109,13 @@ const App = (() => {
           } else receiptWindow?.close();
         } catch (error) { receiptWindow?.close(); toast(String(error?.message || error), "error", "checkout-reconcile-error"); }
         finally { state.paymentProcessing = false; }
+        return;
+      }
+      // Una purga del historial o una factura aún no descargada no invalida el cierre.
+      if (state.checkoutClosures[form.session_id.value]) {
+        if (removeCoveredCheckouts()) renderAdminLive();
+        $("#paymentDialog")?.close();
+        toast("Esta cuenta ya tiene un cierre guardado. Revisa la factura en Ventas.", "error", "checkout-already-closed");
         return;
       }
       const intent = readLocalJson(CHECKOUT_INTENTS_KEY, {})[form.session_id.value];
@@ -12223,10 +12331,8 @@ const App = (() => {
     closeConsumptionProductOptions();
     updateConsumptionDraftAction();
     renderConsumptionSelection();
-    window.requestAnimationFrame(() => {
-      search.focus({ preventScroll: true });
-      search.select();
-    });
+    search.focus({ preventScroll: true });
+    search.select();
   };
 
   const editConsumptionDraftPrice = (priceElement) => {
@@ -12272,10 +12378,8 @@ const App = (() => {
     });
     input.addEventListener("blur", save, { once: true });
     priceElement.replaceWith(input);
-    window.requestAnimationFrame(() => {
-      input.focus({ preventScroll: true });
-      input.select();
-    });
+    input.focus({ preventScroll: true });
+    input.select();
   };
 
   const currentConsumptionDraft = (form, { quiet = false } = {}) => {
@@ -12324,7 +12428,7 @@ const App = (() => {
     else state.consumptionDrafts.push(draft);
     clearConsumptionEntry(form);
     renderConsumptionSelection();
-    window.requestAnimationFrame(() => $("#consumptionProductSearch")?.focus({ preventScroll: true }));
+    $("#consumptionProductSearch")?.focus({ preventScroll: true });
     return true;
   };
 
@@ -12592,7 +12696,7 @@ const App = (() => {
     rememberOptimisticSessionItems(confirmedSession, savedItems, sessionSaved ? {
         payer_name: sessionSaved.payer_name || "",
         assigned_waiter_id: sessionSaved.assigned_waiter_id || ""
-      } : null);
+      } : null, true);
     persistOfflineAdminSnapshot();
     return { sessionId: persistedSessionId, items: savedItems };
   };
@@ -12744,9 +12848,7 @@ const App = (() => {
     closeConsumptionProductOptions();
     dialog.showModal();
     void refreshConsumptionInventory();
-    window.setTimeout(() => {
-      productSearch?.focus({ preventScroll: true });
-    }, 0);
+    productSearch?.focus({ preventScroll: true });
   };
 
   const cancelConsumption = () => {
@@ -12860,7 +12962,9 @@ const App = (() => {
       const remainingItems = (currentOverlay?.expectedItems || []).filter((line) => line.id !== itemId);
       const expectedItems = mergeSessionItems(remainingItems, previousItems.filter((line) => line.id === itemId));
       if (expectedItems.length || currentOverlay?.expectedSession) {
-        state.optimisticSessionStates.set(sessionId, { ...currentOverlay, session: state.sessions.find((entry) => entry.id === sessionId), expectedItems });
+        const savingIds = new Set(currentOverlay?.savingIds || []);
+        savingIds.delete(itemId);
+        state.optimisticSessionStates.set(sessionId, { ...currentOverlay, savingIds, session: state.sessions.find((entry) => entry.id === sessionId), expectedItems });
       } else state.optimisticSessionStates.delete(sessionId);
       persistOfflineAdminSnapshot();
       state.accountsRenderSignature = "";
@@ -12871,7 +12975,7 @@ const App = (() => {
     const confirmedItem = { ...cancelledItem, ...saved };
     state.sessions = state.sessions.map((entry) => entry.id === sessionId
       ? clearPaymentsWithoutConsumption({ ...entry, session_items: mergeSessionItems(entry.session_items, [confirmedItem]) }) : entry);
-    rememberOptimisticSessionItems(state.sessions.find((entry) => entry.id === sessionId), [confirmedItem]);
+    rememberOptimisticSessionItems(state.sessions.find((entry) => entry.id === sessionId), [confirmedItem], undefined, true);
     persistOfflineAdminSnapshot();
     renderAdminLive();
     toast("Consumo eliminado. El inventario permanece sin cambios.", "ok", `consumption-deleted:${itemId}`);
@@ -13025,7 +13129,7 @@ const App = (() => {
     rememberOptimisticSessionItems(confirmedSession, [saved], sessionSaved ? {
         payer_name: sessionSaved.payer_name || "",
         assigned_waiter_id: sessionSaved.assigned_waiter_id || ""
-      } : null);
+      } : null, true);
     persistOfflineAdminSnapshot();
     if (!silent) toast(itemId ? "Consumo actualizado." : "Producto agregado a la cuenta.", "ok", `consumption-saved:${saved.id}`);
     if (openPaymentAfter) openPaymentDialog(sessionId);
@@ -13330,6 +13434,7 @@ const App = (() => {
   };
 
   const bindAdmin = () => {
+    window.addEventListener("storage", receiveCheckoutClosures);
     $("#toggleOpenBalance")?.addEventListener("click", () => {
       openBalanceHidden = !openBalanceHidden;
       try { localStorage.setItem(OPEN_BALANCE_PRIVACY_KEY, openBalanceHidden ? "1" : "0"); } catch (_) { /* La preferencia se mantiene en memoria. */ }

@@ -386,3 +386,57 @@ test('Un escaneo en Venta individual dibuja inmediatamente producto y total sin 
  assert.equal(await page.locator('#paymentForm [name="payment_method"]:checked').inputValue(),'transfer');
  await context.close();}finally{await session.close();}
 });
+
+test('Foco de modales al pasar rápidamente entre importes y continuar escribiendo', async () => {
+  const session = await launch();
+  try {
+    const page = await session.browser.newPage();
+    await boot(page, session.url);
+    const result = await page.evaluate(async () => {
+      const dialog = document.querySelector('#inventoryDialog');
+      const cost = dialog.querySelector('[name=cost_price]');
+      const price = dialog.querySelector('[name=sale_price]');
+      let focusEvents = 0;
+      dialog.addEventListener('focusin', () => focusEvents++);
+      dialog.showModal();
+      cost.focus();
+      price.focus();
+      const before = focusEvents;
+      await new Promise(resolve => setTimeout(resolve, 100));
+      const extra = focusEvents - before;
+      const current = document.activeElement.name;
+      price.value = '1200';
+      price.dispatchEvent(new Event('input', { bubbles: true }));
+      cost.focus();
+      dialog.querySelector('[name=product_name]').focus();
+      await new Promise(resolve => setTimeout(resolve, 60));
+      return { extra, current, last: document.activeElement.name };
+    });
+    assert.deepEqual(result, { extra: 0, current: 'sale_price', last: 'product_name' });
+  } finally { await session.close(); }
+});
+
+test('Foco y valores de venta sobreviven a los refrescos de sincronización', async () => {
+  const session = await launch();
+  try {
+    const page = await session.browser.newPage();
+    await boot(page, session.url);
+    const result = await page.evaluate(async () => {
+      salesApi.showAdminSection('service');
+      const form = document.querySelector('#paymentForm');
+      const id = form.session_id.value;
+      form.cash_received.focus();
+      form.cash_received.value = '$65.000';
+      for (let i = 0; i < 4; i++) salesApi.showAdminSection('service');
+      await new Promise(resolve => setTimeout(resolve, 80));
+      const cash = form.cash_received.value;
+      const active = document.activeElement.name;
+      salesApi.openConsumptionDialog(id, { quickCheckout: true });
+      const quantity = document.querySelector('#consumptionForm [name=quantity]');
+      quantity.focus();
+      await new Promise(resolve => setTimeout(resolve, 80));
+      return { cash, active, same: id === form.session_id.value, quantity: document.activeElement === quantity };
+    });
+    assert.deepEqual(result, { cash: '$65.000', active: 'cash_received', same: true, quantity: true });
+  } finally { await session.close(); }
+});

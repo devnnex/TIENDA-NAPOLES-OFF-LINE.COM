@@ -22,5 +22,10 @@ vm.runInContext(source.slice(from,to)+';globalThis.read=loadAdminData;',context)
  assert.equal(state.sessions[0].session_items[0].unit_price,8000);
  remote={sessions:[],requests:[]};assert.equal(await context.read(),true);
  assert.equal(state.sessions.length,0,'Una respuesta autorizada válida y vacía sí libera las cuentas cerradas o retiradas.');
+ state.sessions=[account]; // Una copia local cambió después de aceptar el snapshot vacío.
+ assert.equal(await context.read(),true);
+ assert.equal(state.sessions.length,0,'Repetir el mismo snapshot debe retirar una copia local que reapareció.');
+ remote=null;await context.read();
+ assert.equal(state.sessions.length,0,'Una caída de red posterior no restaura la caché antigua.');
  console.log('PASS cuentas: error de red/RLS conserva datos; snapshot autorizado actualiza precio/nombre y acepta vacío confirmado.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

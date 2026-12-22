@@ -184,3 +184,16 @@ test("si falla una cancelacion, no restaura otro consumo que se elimino mientras
   const merged = h.api.mergeOptimisticSessions(h.snapshot([first, second]))[0];
   assert.equal(merged.session_items.find(row => row.id === second.id).status, "cancelled");
 });
+
+test("un cobro en BCA retira el consumo offline al vaciarse su cola, aunque la lectura nunca viera la mesa abierta", async () => {
+  const h = harness();
+  await h.api.addConsumptionBatch(h.form, [{ itemName: "Producto", quantity: 1, unitPrice: 5000 }]);
+  const readStartedAt = Date.now() + 1000;
+  const pendingSessionIds = new Set(["account"]);
+  assert.equal(h.api.mergeOptimisticSessions([], { readStartedAt, pendingSessionIds }).length, 1);
+  pendingSessionIds.clear();
+  assert.equal(h.api.mergeOptimisticSessions([], { readStartedAt: 1, pendingSessionIds }).length, 1);
+  assert.equal(h.api.mergeOptimisticSessions([], { readStartedAt }).length, 1);
+  assert.equal(h.api.mergeOptimisticSessions([], { readStartedAt, pendingSessionIds }).length, 0);
+  assert.equal(h.state.optimisticSessionStates.size, 0);
+});

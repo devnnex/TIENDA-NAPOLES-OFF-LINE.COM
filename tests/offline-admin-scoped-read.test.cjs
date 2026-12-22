@@ -54,3 +54,11 @@ assert.equal(merged.sessions[0].session_items.find(i=>i.id==='item-a').quantity,
 assert.ok(merged.sessions[0].session_items.some(i=>i.id==='item-remote'),'Solo se protege la línea pendiente, no toda la cuenta.');
 assert.equal(merged.sessions[0].session_payments[0].amount,5000);
 console.log('Lectura por cuenta y campo: conserva pendientes y muestra cambios recientes de la misma cuenta y otras cuentas.');
+
+for (const status of ['failed', 'conflict']) {
+  const rejected = { ...record('rpc:replay_table_session_change', ['a'], ['a'], 'closed'), status };
+  scope = pendingAdminReadScope(cached, { blockingRecords: [rejected] });
+  const current = mergePendingAdminRows(live, cached, scope).sessions.find(row => row.id === 'a');
+  assert.ok(current?.session_items.some(item => item.id === 'item-remote'),
+    'Si se rechaza el cierre, las líneas nuevas requieren revisión y no se deben ocultar.');
+}

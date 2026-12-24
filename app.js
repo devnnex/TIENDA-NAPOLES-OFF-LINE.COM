@@ -1576,8 +1576,12 @@ const App = (() => {
     if (!$("#globalSyncStatus")) return;
     const [counts] = await Promise.all([getOfflineSyncStatus(), flushDurableWrites()]);
     const jobs = readAppsScriptOutbox();
-    const visibleIssues = counts.issues || [];
-    const issues = Number(counts.failed || 0) + Number(counts.conflict || 0)
+    // Solo presentación. El cierre sigue pendiente hasta que el servidor lo confirme.
+    const allIssues = counts.issues || [];
+    const visibleIssues = allIssues.filter(entry => !(entry.entity === "rpc:replay_table_session_change"
+      && (entry.consumptionConflict || /^400\b.*\bP0001\b.*El consumo cambi[oó]/i.test(entry.error || ""))));
+    const silentClosures = allIssues.length - visibleIssues.length;
+    const issues = Math.max(0, Number(counts.failed || 0) + Number(counts.conflict || 0) - silentClosures)
       + jobs.filter((job) => ["failed", "conflict"].includes(job.status)).length;
     const pending = Number(counts.pending || 0) + Number(counts.syncing || 0)
       + jobs.filter(job => ["pending", "syncing"].includes(job.status)).length
@@ -1599,15 +1603,7 @@ const App = (() => {
       upsert_inventory: "inventario"
     };
     const issueDetails = [
-      ...visibleIssues.map((entry) => {
-        if (entry.consumptionConflict) {
-          const invoice = state.invoiceHistory?.find(row => row.sessionId === entry.consumptionConflict);
-          return "El consumo del servidor difiere del cierre guardado. Revisa " +
-            (invoice?.number ? "la factura " + invoice.number : "la cuenta " + entry.consumptionConflict) +
-            " en Ventas antes de volver a cobrar.";
-        }
-        return `${issueNames[entry.entity] || entry.entity}: ${entry.status}${entry.error ? ` (${entry.error})` : ""}${entry.operationId ? ` [${entry.operationId}]` : ""}`;
-      }),
+      ...visibleIssues.map((entry) => `${issueNames[entry.entity] || entry.entity}: ${entry.status}${entry.error ? ` (${entry.error})` : ""}${entry.operationId ? ` [${entry.operationId}]` : ""}`),
       ...jobs.filter((job) => ["failed", "conflict"].includes(job.status))
         .map((job) => `${issueNames[job.action] || job.action}: ${job.status}${job.lastError ? ` (${String(job.lastError).slice(0, 160)})` : ""}`)
     ];
@@ -1619,11 +1615,11 @@ const App = (() => {
     if (!counts.controllerAvailable) {
       setGlobalSyncStatus("Sin protección offline; recarga la aplicación", "error", "triangle-alert");
     } else if (issues) {
-      const subject = visibleIssues[0]?.consumptionConflict ? "verificar consumo en Ventas" : issueNames[firstIssue] || firstIssue;
+      const subject = issueNames[firstIssue] || firstIssue;
       setGlobalSyncStatus(`Error de sincronización · ${issues} ${issues === 1 ? "operación" : "operaciones"} por revisar${subject ? ` (${subject})` : ""}`, "error", "triangle-alert");
     } else if (displayPhase === "offline") {
       setGlobalSyncStatus("Sin conexión · listo para sincronizar", "offline", "cloud-off");
-    } else if (pending) {
+    } else if (pending || silentClosures) {
       $("#globalSyncStatus").hidden = true;
     } else if (displayPhase === "reconnecting") {
       setGlobalSyncStatus("Conexión restablecida", "offline", "wifi");

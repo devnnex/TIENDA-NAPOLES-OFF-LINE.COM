@@ -14,12 +14,13 @@ const pinEnd = source.indexOf("  const toggleUserAccess =", pinStart);
 assert.ok(statusStart > 0 && statusEnd > statusStart && pinStart > 0 && pinEnd > pinStart);
 
 const badge = { hidden: true, dataset: {}, title: "", className: "", innerHTML: "" };
+const retryButton = { hidden: true };
 const navigator = { onLine: true };
 let now = 1000;
 let pendingTimer = null;
 let queueStatus = { controllerAvailable: true, pending: 2, syncing: 0, failed: 0, conflict: 0, issues: [] };
 const statusContext = vm.createContext({
-  $: (selector) => selector === "#globalSyncStatus" ? badge : null,
+  $: (selector) => selector === "#globalSyncStatus" ? badge : selector === "#retryPendingSync" ? retryButton : null,
   navigator,
   Date: { now: () => now },
   window: {
@@ -74,6 +75,28 @@ vm.runInContext(`${source.slice(pinStart, pinEnd)}
   assert.equal(badge.hidden, true);
   assert.equal(pendingTimer.delay, 60000);
 
+  const closure = { entity: "rpc:replay_table_session_change", status: "failed", consumptionConflict: "session-a",
+    error: "400 · P0001 · El consumo cambió. Actualiza la cuenta antes de cobrar." };
+  const savedQueue = queueStatus;
+  for (const entry of [closure, { ...closure, consumptionConflict: undefined }]) {
+    queueStatus = { ...savedQueue, pending: 0, failed: 1, issues: [entry] };
+    const before = structuredClone(queueStatus);
+    for (now of [3000, 63000]) {
+      await statusContext.testStatus.updateGlobalSyncStatus();
+      assert.equal(badge.hidden, true, "La conciliación no muestra un error ni una confirmación verde.");
+      assert.equal(badge.title, "");
+      assert.equal(retryButton.hidden, true);
+      assert.deepEqual(queueStatus, before);
+    }
+    queueStatus = { ...queueStatus, failed: 2, issues: [entry, { entity: "rpc:record_session_payment", status: "failed", error: "Abono rechazado" }] };
+    await statusContext.testStatus.updateGlobalSyncStatus();
+    assert.equal(badge.hidden, false);
+    assert.equal(retryButton.hidden, false);
+    assert.match(badge.innerHTML, /1 operación por revisar.*abonos/);
+    assert.match(badge.title, /Abono rechazado/);
+    assert.doesNotMatch(badge.title, /P0001|consumo|replay_table_session_change/);
+  }
+  queueStatus = savedQueue;
   now = 62000;
   await statusContext.testStatus.updateGlobalSyncStatus();
   assert.equal(badge.hidden, true, "El tiempo no convierte pendientes en confirmados.");

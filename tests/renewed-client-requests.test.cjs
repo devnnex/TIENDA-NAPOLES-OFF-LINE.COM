@@ -154,3 +154,20 @@ test('un envío anterior detenido no retiene el siguiente llamado ni duplica IDs
  await guest.drain();assert.equal(h.saved.size,1,'El segundo llamado llega mientras la primera escritura continúa detenida.');release();await guest.drain();assert.equal(h.saved.size,2);assert.equal(h.signals.flat().length,2);
  assert.equal(guest.state.requestOutboxInFlight.size,0);
 });
+
+test('si falla el lote QR, el envío individual conserva el UUID y solo los seis campos de la RPC', async () => {
+  const h = harness(), guest = h.client('7'), calls = [];
+  guest.state.sb.rpc = async (name, payload) => {
+    if (name === 'createServiceRequestsBatch') return { data: null };
+    calls.push({ name, payload });
+    return { data: { request: { ...payload, id: payload.request_id, status: 'pending' } } };
+  };
+  const event = guest.api.createRequest('waiter');
+  await guest.drain();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, 'createServiceRequest');
+  assert.deepEqual(Object.keys(calls[0].payload).sort(), ['message','request_id','request_type','session_id','table_access_code','table_id']);
+  assert.equal(calls[0].payload.request_id, event.id);
+  assert.equal(guest.state.requestOutboxMemory.length, 0);
+  assert.equal(h.signals[0][0], event.id);
+});

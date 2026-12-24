@@ -32,6 +32,11 @@ function harness(storage = new Map()) {
   state.sb = {
     rpc: async (name, payload) => {
       if (name === 'getAdminSnapshot') return { data: backend.snapshot };
+      if (name === 'replay_table_session_change') {
+        if (backend.beforeClose) await backend.beforeClose();
+        assert.equal(payload.p_expected_paid, 0);
+        return { data: backend.closeFails ? null : { session: { id: payload.p_session_id, ...payload.p_patch } } };
+      }
       if (name === 'closeChatSession') return { data: { closed: true } };
       assert.equal(name, 'acknowledgeServiceRequests');
       if (backend.beforeWrite) await backend.beforeWrite();
@@ -273,6 +278,17 @@ function harness(storage = new Map()) {
   closedReload.backend.readsFail = true;
   await closedReload.api.loadAdminData();
   assert.deepEqual([...closedReload.ids()], ['other-table'], 'Recargar con una respuesta atrasada no revive las solicitudes de una mesa cerrada.');
+
+  const delayed = harness();
+  const later = request('next-guest', 7, 'waiter', 'table-a', 'session-new');
+  delayed.state.sessions = [{ id: 'session-a', table_id: 'table-a' }];
+  delayed.state.requests = [{ ...first }];
+  delayed.backend.rows = [{ ...first }, { ...later }];
+  delayed.backend.beforeClose = async () => { delayed.state.requests.push({ ...later }); };
+  await delayed.api.closeSession('session-a');
+  await tick();
+  assert.deepEqual([...delayed.ids()], ['next-guest']);
+  assert.equal(delayed.backend.rows[1].status, 'pending', 'Un cierre en tránsito no acepta solicitudes nuevas de la misma mesa.');
 
   const failedClose = harness();
   failedClose.backend.rows = [{ ...first }];

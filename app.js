@@ -1588,6 +1588,8 @@ const App = (() => {
       table_sessions: "cuentas de mesa",
       session_items: "consumos",
       service_requests: "pedidos",
+      "rpc:record_session_payment": "abonos",
+      "rpc:replay_table_session_change": "cuenta de mesa",
       menu_categories: "categorías",
       menu_items: "productos",
       record_sale: "ventas",
@@ -1597,7 +1599,15 @@ const App = (() => {
       upsert_inventory: "inventario"
     };
     const issueDetails = [
-      ...visibleIssues.map((entry) => `${issueNames[entry.entity] || entry.entity}: ${entry.status}${entry.error ? ` (${entry.error})` : ""}${entry.operationId ? ` [${entry.operationId}]` : ""}`),
+      ...visibleIssues.map((entry) => {
+        if (entry.consumptionConflict) {
+          const invoice = state.invoiceHistory?.find(row => row.sessionId === entry.consumptionConflict);
+          return "El consumo del servidor difiere del cierre guardado. Revisa " +
+            (invoice?.number ? "la factura " + invoice.number : "la cuenta " + entry.consumptionConflict) +
+            " en Ventas antes de volver a cobrar.";
+        }
+        return `${issueNames[entry.entity] || entry.entity}: ${entry.status}${entry.error ? ` (${entry.error})` : ""}${entry.operationId ? ` [${entry.operationId}]` : ""}`;
+      }),
       ...jobs.filter((job) => ["failed", "conflict"].includes(job.status))
         .map((job) => `${issueNames[job.action] || job.action}: ${job.status}${job.lastError ? ` (${String(job.lastError).slice(0, 160)})` : ""}`)
     ];
@@ -1609,7 +1619,7 @@ const App = (() => {
     if (!counts.controllerAvailable) {
       setGlobalSyncStatus("Sin protección offline; recarga la aplicación", "error", "triangle-alert");
     } else if (issues) {
-      const subject = issueNames[firstIssue] || firstIssue;
+      const subject = visibleIssues[0]?.consumptionConflict ? "verificar consumo en Ventas" : issueNames[firstIssue] || firstIssue;
       setGlobalSyncStatus(`Error de sincronización · ${issues} ${issues === 1 ? "operación" : "operaciones"} por revisar${subject ? ` (${subject})` : ""}`, "error", "triangle-alert");
     } else if (displayPhase === "offline") {
       setGlobalSyncStatus("Sin conexión · listo para sincronizar", "offline", "cloud-off");
@@ -1641,7 +1651,7 @@ const App = (() => {
     const inventoryProductId = String(job.payload?.item?.productId || job.payload?.adjustment?.productId || job.payload?.productId || "");
     if (inventoryProductId) productIds.add(inventoryProductId);
     return counts.blockingRecords.some((record) => {
-      if (!entities.includes(record.entity)) return false;
+      if (!entities.includes(record.entity) || (record.requestResolution && !record.sessionIds?.length)) return false;
       if (job.action !== "record_sale" && (record.entity !== "menu_items" || !inventoryProductId)) return true;
       if (["table_sessions", "session_items", "service_requests", "rpc:record_session_payment", "rpc:replay_table_session_change"].includes(record.entity)) {
         const ids = record.entity === "table_sessions" ? record.recordIds : record.sessionIds;
@@ -4091,16 +4101,14 @@ const App = (() => {
         const session = await prepareRequestSession(event);
         return session ? { ...event, session_id: session.id } : event;
       }));
-      const batch = await readRealtimeData(
-        state.sb.rpc("createServiceRequestsBatch", {
-          requests: prepared.map(({ attempts, next_attempt_at, ...event }) => event)
-        })
-      );
+      // Los contadores de reintento no forman parte de la firma de la RPC.
+      const events = prepared.map(({ attempts, next_attempt_at, ...event }) => event);
+      const batch = await readRealtimeData(state.sb.rpc("createServiceRequestsBatch", { requests: events }));
       results = batch?.results || null;
 
       // Compatibilidad mientras se publica el backend por lotes.
       if (!results) {
-        results = await Promise.all(prepared.map(async (item) => {
+        results = await Promise.all(events.map(async (item) => {
           let result = await readRealtimeData(state.sb.rpc("createServiceRequest", item));
           if (result?.duplicate && result.request?.id !== item.request_id) result = null;
           if (result) return result;
@@ -4118,10 +4126,11 @@ const App = (() => {
       }
 
       const succeeded = new Set();
-      (results || []).forEach((result, index) => {
-        const queued = due[index];
+      const byId = new Map(due.map(item => [item.request_id, item]));
+      (results || []).forEach(result => {
         const request = result?.request || result;
-        if (!queued || request?.id !== queued.request_id || !request.status) return;
+        const queued = byId.get(request?.id);
+        if (!queued || request.table_id !== queued.table_id || !request.status) return;
         succeeded.add(queued.request_id);
         state.clientRequests = [request, ...state.clientRequests.filter((item) => item.id !== queued.request_id && item.id !== request.id)];
       });
@@ -4135,9 +4144,13 @@ const App = (() => {
         return [{ ...item, attempts, next_attempt_at: Date.now() + delay }];
       });
       writeRequestOutbox(nextOutbox);
+      if (due.some(item => !succeeded.has(item.request_id) && !item.attempts && item.table_id === state.currentTable?.id))
+        toast("Solicitud pendiente. Volveremos a intentar el envío.", "ok", "request-retry");
       if (succeeded.size) {
-        const requestIds = (results || []).map((result) => (result?.request || result)?.id).filter(Boolean);
+        const requestIds = [...succeeded];
         void signalRequestArrival(0, requestIds);
+        if (due.some(item => succeeded.has(item.request_id) && item.request_type === "waiter" && item.table_id === state.currentTable?.id))
+          toast("Solicitud enviada al equipo.", "ok", "request-sent:waiter");
         try { Promise.resolve(state.adminBroadcastChannel?.send?.({ type: "broadcast", event: "request-arrived", payload: { requestIds } })).catch(() => undefined); } catch (_) {}
         try { Promise.resolve(state.adminBroadcastChannel?.send?.({ type: "broadcast", event: "refresh", payload: {} })).catch(() => undefined); } catch (_) {}
       }
@@ -4739,7 +4752,7 @@ const App = (() => {
       button.classList.add("is-pending");
       window.setTimeout(() => button.classList.remove("is-pending"), 260);
     }
-    toast(`${REQUEST_LABELS[type]} enviada. El equipo la recibira en segundos.`, "ok", `request-sent:${type}`);
+    if (!navigator.onLine) toast("Solicitud pendiente. Se enviará cuando vuelva la conexión.", "ok", "request-pending:" + type);
     queueServiceRequest({
       request_id: requestId,
       table_id: tableId,
@@ -5535,8 +5548,9 @@ const App = (() => {
     const ids = [...new Set(Array.isArray(requestIds) ? requestIds : [])].filter((id) => typeof id === "string").slice(0, 30);
     if (!state.authToken || !ids.length) return;
     // El aviso solo lleva IDs: la notificación se confirma leyendo Supabase.
+    const token = state.authToken;
     const rows = await readRealtimeData(state.sb.from("service_requests").select("*").in("id", ids));
-    receiveAdminRequests(rows);
+    if (token === state.authToken) receiveAdminRequests(rows);
   };
 
   let adminRequestPollBusy = false;
@@ -5626,7 +5640,7 @@ const App = (() => {
           sessionIds.add(id);
         }
       } else {
-        if (!ids.length) return { safe: false, sessionIds, requestIds, closedIds };
+        if (!ids.length && !entry.requestResolution) return { safe: false, sessionIds, requestIds, closedIds };
         for (const id of ids) {
           requestIds.add(id);
         }
@@ -5741,7 +5755,25 @@ const App = (() => {
     });
   };
 
+  const retryVerifiedClosures = (records, snapshot, authToken) => {
+    // Comparar el comprobante con la lectura remota antes de mezclar la caché.
+    // El mismo importe o un subconjunto de productos no prueban el cierre.
+    for (const entry of records || []) {
+      if (!entry.rejectedClosure) continue;
+      const sessionId = entry.sessionIds[0];
+      const receipt = state.checkoutClosures?.[sessionId];
+      if (!receipt || receipt.closedAt !== entry.rejectedClosure) continue;
+      const current = snapshot.sessions.find(row => row.id === sessionId);
+      if (current?.status === "open" && Array.isArray(current.session_items) && Array.isArray(current.session_payments)
+        && checkoutSessionSignature(current) === receipt.signature) {
+        navigator.serviceWorker?.controller?.postMessage({ type: "RETRY_MATCHED_CLOSURE", sessionId,
+          closedAt: receipt.closedAt, authToken });
+      }
+    }
+  };
+
   const loadAdminData = async () => {
+    const paymentRevision = state.paymentRevision;
     const readScope = state.authToken || "";
     let cachedSnapshot = readOfflineAdminSnapshot();
     const retainCachedSnapshot = () => {
@@ -5778,6 +5810,7 @@ const App = (() => {
         state.readBudget?.settled("admin-snapshot",false,readScope);
         return retainCachedSnapshot();
       }
+      retryVerifiedClosures(queueAfterRead.blockingRecords, remoteSnapshot, readScope);
     }
     const snapshot = remoteSnapshot ? mergePendingAdminRows(remoteSnapshot, cachedSnapshot, pendingScope) : null;
     if (snapshot?.pos_features) { state.posFeatures = snapshot.pos_features; if (!state.drawerReceiverTimer) startDrawerReceiver(); }
@@ -5816,6 +5849,11 @@ const App = (() => {
         status: previous && !accepted ? "pending" : request.status
       });
     });
+    // Durante la verificación por ID pueden llegar nuevos avisos o un abono.
+    for (const row of state.requests) {
+      if (row.status === "pending" && !completed.has(row.id) && !knownPending.has(row.id)) knownPending.set(row.id, row);
+    }
+    if (paymentRevision !== state.paymentRevision) return false;
     const merged = [...knownPending.values()].sort(compareRequestArrival);
     const requests = mergeOptimisticRequests(merged);
     const inFlightPending = merged.filter((request) => request.status === "pending" && state.optimisticRequestStates.has(request.id));
@@ -6090,8 +6128,9 @@ const App = (() => {
     const session = state.sessions.find((row) => row.id === sessionId);
     const form = $("#abonoForm"), dialog = $("#abonoDialog");
     if (!session || !form || !dialog) return;
-    if (!state.posFeatures?.abonos) { toast("Primero activa los abonos ejecutando la migración SQL en Supabase y actualiza la sesión.", "error", "abonos-backend"); return; }
     if (sessionBalance(session) <= 0) { toast("Esta cuenta no tiene saldo pendiente.", "error"); return; }
+    if (form.dataset.saving === "1") return;
+    if (form.session_id.value !== session.id) delete form.dataset.paymentId;
     form.reset(); form.session_id.value = session.id;
     $("#abonoTitle").textContent = "Abonar a " + sessionLabel(session);
     $("#abonoBalance").textContent = "Saldo pendiente: " + money(sessionBalance(session));
@@ -6103,21 +6142,27 @@ const App = (() => {
     let session = state.sessions.find((row) => row.id === form.session_id.value);
     const amount = currencyInputNumber(form.amount);
     if (!session || amount <= 0 || amount > sessionBalance(session)) { toast("El abono debe ser mayor a cero y no superar el saldo pendiente.", "error"); return; }
+    const method = form.payment_method.value;
     const id = form.dataset.paymentId || uid(); form.dataset.paymentId = id;
     form.dataset.saving = "1"; const button = form.querySelector('[type="submit"]'); button.disabled = true;
     try {
       const { data, error } = await state.sb.rpc("record_session_payment", { auth_token: state.authToken, payment_id: id,
-        p_session_id: session.id, p_amount: amount, p_method: form.payment_method.value, p_reference: form.reference.value.trim(), p_created_at: new Date().toISOString() });
-      if (error || !data?.payment) { toast(error?.message || "El abono no pudo guardarse. La cuenta conserva su saldo.", "error", "abono-failed"); return; }
+        p_session_id: session.id, p_amount: amount, p_method: method, p_reference: form.reference.value.trim(), p_created_at: new Date().toISOString() });
+      if (error || data?.payment?.id !== id || data.payment.session_id !== session.id
+        || Number(data.payment.amount) !== amount || data.payment.payment_method !== method) {
+        toast(error?.message || "No se pudo confirmar el abono. Revisa la cuenta antes de reintentar.", "error", "abono-failed");
+        return;
+      }
       // The account list may have refreshed while the payment was in flight.
       session = state.sessions.find(row => row.id === session.id) || session;
       session.session_payments = [...sessionPayments(session).filter(row => row.id !== id), data.payment];
+      state.paymentRevision = (state.paymentRevision || 0) + 1;
       if (typeof persistOfflineAdminSnapshot === "function") {
         persistOfflineAdminSnapshot();
         if (typeof flushDurableWrites === "function" && typeof OFFLINE_ADMIN_SNAPSHOT_KEY !== "undefined")
           await flushDurableWrites([OFFLINE_ADMIN_SNAPSHOT_KEY]);
       }
-      if (form.payment_method.value === "cash" && !data.duplicate) void openCashDrawer({ localOnly: true });
+      if (method === "cash" && !data.duplicate) void openCashDrawer({ localOnly: true });
       delete form.dataset.paymentId; $("#abonoDialog")?.close();
       state.accountsRenderSignature = ""; state.adminSnapshotSignature = "";
       if (!data.payment._offline_pending) notifyAdminPeers({ operational:true });
@@ -6127,7 +6172,7 @@ const App = (() => {
         renderTableConsumptionPreview(session);
         if (wasVisible) setTableConsumptionPreviewVisible(true);
       }
-      toast("Abono guardado: " + money(amount) + ". Saldo: " + money(sessionBalance(session)), "ok", "abono:" + id);
+      toast((data.payment._offline_pending ? "Abono guardado en este equipo, pendiente de sincronizar. " : "Abono guardado: ") + money(amount) + ". Saldo: " + money(sessionBalance(session)), "ok", "abono:" + id);
     } catch (error) {
       toast(error?.message || "No se pudo confirmar el abono. Revisa el registro antes de volver a intentarlo.", "error", "abono-failed");
     } finally { delete form.dataset.saving; button.disabled = false; }
@@ -11127,7 +11172,10 @@ const App = (() => {
     }
     const originalSessions = state.sessions;
     const originalRequests = state.requests;
-    const belongsToClosingTable = (request) => session.table_id ? request.table_id === session.table_id : request.session_id === id;
+    // Un cierre retrasado no debe atender la siguiente ocupación de la mesa.
+    const closingRequestIds = new Set(originalRequests.filter(row => row.id && row.status !== "resolved"
+      && (row.session_id === id || (!row.session_id && session.table_id && row.table_id === session.table_id))).map(row => row.id));
+    const belongsToClosingTable = request => closingRequestIds.has(request.id);
     state.optimisticSessionStates.set(id, {
       mode: "remove",
       session,
@@ -11142,16 +11190,13 @@ const App = (() => {
     const closedAt = checkout?.closedAt || new Date().toISOString();
     const closure = { status: "closed", closed_at: closedAt, subtotal: totals.subtotal,
       discount: totals.discount, tax: totals.tax, service_fee: totals.serviceFee, total: totals.total };
-    let saved;
-    if (state.posFeatures?.abonos) {
-      const result = await retryPosMutation(() => state.sb.rpc("replay_table_session_change", {
-        auth_token: state.authToken, p_session_id: id, p_patch: closure,
-        p_expected_status: "open", p_expected_paid: checkout?.paid ?? sessionPaid(session)
-      }), 4);
-      saved = result?.session || null;
-    } else {
-      saved = await retryPosMutation(() => state.sb.from("table_sessions").update(closure).eq("id",id).eq("status","open").select("*").single(), 4);
-    }
+    // La primera lectura puede no haber llegado aún. El servidor siempre
+    // comprueba los abonos y el consumo bajo el bloqueo de la cuenta.
+    const result = await retryPosMutation(() => state.sb.rpc("replay_table_session_change", {
+      auth_token: state.authToken, p_session_id: id, p_patch: closure,
+      p_expected_status: "open", p_expected_paid: checkout?.paid ?? sessionPaid(session)
+    }), 4);
+    let saved = result?.session || null;
     if (saved && (String(saved.id) !== String(id) || saved.status !== "closed")) saved = null;
     if (!saved) {
       const confirmed = await readRealtimeData(state.sb.from("table_sessions").select("*").eq("id", id).maybeSingle(), 5000);
@@ -11179,9 +11224,16 @@ const App = (() => {
       session: { ...session, ...saved },
       retainUntil: Date.now() + 30_000
     });
-    void retryPosMutation(() => state.sb.from("service_requests").update({ status: "resolved" }).eq(session.table_id ? "table_id" : "session_id", session.table_id || id).select("id")).then(result => {
-      if (!result) toast("Cuenta cerrada; falta actualizar sus solicitudes. Se verificarán en el próximo refresco.", "error", "checkout-requests-pending:" + id);
-    });
+    const requestIds = [...closingRequestIds];
+    const hasOrphans = originalRequests.some(row => !row.session_id && closingRequestIds.has(row.id));
+    for (let offset = 0; offset < requestIds.length; offset += 100) {
+      void retryPosMutation(() => {
+        const query = state.sb.from("service_requests").update({ status: "resolved" }).in("id", requestIds.slice(offset, offset + 100));
+        return (hasOrphans ? query.eq("table_id", session.table_id) : query.eq("session_id", id)).select("id");
+      }).then(result => {
+        if (!result) toast("Cuenta cerrada. Se volverán a comprobar las solicitudes pendientes.", "error", "checkout-requests-pending:" + id);
+      });
+    }
     state.requests = state.requests.map((request) => belongsToClosingTable(request) ? { ...request, status: "resolved" } : request);
     rememberCompletedAdminRequests([...originalRequests, ...readPendingAdminRequests(), ...state.requests].filter(belongsToClosingTable).map((request) => request.id));
     persistPendingAdminRequests([...readPendingAdminRequests().filter((request) => !belongsToClosingTable(request)), ...state.requests]);
@@ -11811,8 +11863,7 @@ const App = (() => {
     // In particular, equal totals do not prove that the same products were billed.
     let alreadyClosed = false;
     if (navigator.onLine && !isLocalWalkInSession(session)) {
-      const relations = state.posFeatures?.abonos ? ",session_payments(*)" : "";
-      const query = state.sb.from("table_sessions").select("*,session_items(*)" + relations).eq("id", session.id).maybeSingle();
+      const query = state.sb.from("table_sessions").select("*,session_items(*),session_payments(*)").eq("id", session.id).maybeSingle();
       if (query.abortSignal) query.abortSignal(AbortSignal.timeout(5000));
       let result;
       try { result = await query; } catch (_) { result = null; }
@@ -11828,7 +11879,7 @@ const App = (() => {
           const current = snapshot.data.sessions.find(row => String(row.id) === String(session.id));
           if (current) {
             if (!Array.isArray(current.session_items)
-              || (state.posFeatures?.abonos && !Array.isArray(current.session_payments))) return false;
+              || !Array.isArray(current.session_payments)) return false;
             result = { data: current };
           } else {
             const statusQuery = state.sb.rpc("get_table_session_for_sync", { auth_token: state.authToken, p_session_id: session.id });
@@ -12014,6 +12065,10 @@ const App = (() => {
     }
     if (!(session.session_items || []).some((item) => item.status !== "cancelled")) {
       if (!preview) toast("Agrega al menos un producto antes de cobrar.", "error", `empty-payment:${session.id}`);
+      return;
+    }
+    if (state.optimisticSessionStates?.get(session.id)?.savingIds?.size) {
+      if (!preview) toast("Se está guardando el último consumo. Confirma el cobro cuando termine.", "error", "payment-saving-items");
       return;
     }
     const checkoutPaid = sessionPaid(session);
@@ -15451,10 +15506,10 @@ const App = (() => {
     if (cachedOperations) {
       restoreCachedSessionClosures(cachedOperations);
       state.sessions = mergeOptimisticSessions(cachedOperations.sessions);
+      state.posFeatures = cachedOperations.posFeatures || {};
       if (state.offlineLoginPending || !navigator.onLine) {
         const completed = rememberCompletedAdminRequests();
         state.requests = mergeOptimisticRequests(cachedOperations.requests.filter((request) => request.status !== "pending" || !completed.has(request.id)));
-        state.posFeatures = cachedOperations.posFeatures || {};
       }
     }
     state.adminStartupPending = false;

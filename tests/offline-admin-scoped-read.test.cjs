@@ -62,3 +62,25 @@ for (const status of ['failed', 'conflict']) {
   assert.ok(current?.session_items.some(item => item.id === 'item-remote'),
     'Si se rechaza el cierre, las líneas nuevas requieren revisión y no se deben ocultar.');
 }
+
+{
+  const messages = [];
+  const current = {id:'a',status:'open',session_items:[{id:'line',quantity:1,unit_price:500}],session_payments:[]};
+  const env = vm.createContext({ state:{checkoutClosures:{}}, sessionPaid:r=>r.session_payments.reduce((sum,p)=>sum+p.amount,0),
+    sessionTotals:()=>({total:500}), navigator:{serviceWorker:{controller:{postMessage:m=>messages.push(m)}}} });
+  const block = (a,b) => source.slice(source.indexOf('  const '+a+' ='), source.indexOf('  const '+b+' ='));
+  vm.runInContext(block('checkoutLinesSignature','checkoutReceiptCovers') + block('retryVerifiedClosures','loadAdminData')
+    + ';globalThis.retry=retryVerifiedClosures;globalThis.signature=checkoutSessionSignature;',env);
+  env.state.checkoutClosures.a = {signature:env.signature(current),closedAt:'time'};
+  const rejected = {entity:'rpc:replay_table_session_change',sessionIds:['a'],sessionStatus:'closed',status:'failed',rejectedClosure:'time'};
+  const resolution = {entity:'service_requests',requestResolution:true,recordIds:[]};
+  assert.equal(pendingAdminReadScope(cached,{blockingRecords:[rejected,resolution]}).safe,true);
+  for (const row of [{...current,session_items:[{...current.session_items[0],id:'other'}]},
+    {...current,session_payments:[{amount:10}]},{...current,session_payments:undefined},{...current,status:'closed'}]) {
+    env.retry([rejected],{sessions:[row]},'staff');
+  }
+  assert.equal(messages.length,0);
+  env.retry([rejected],{sessions:[current]},'staff');
+  assert.equal(messages.length,1);
+  assert.equal(messages[0].sessionId,'a');
+}

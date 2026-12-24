@@ -85,7 +85,7 @@ const context = vm.createContext({
 const workerPath = path.join(__dirname, "..", "service-worker.js");
 const workerSource = fs.readFileSync(workerPath, "utf8");
 vm.runInContext(`${workerSource}\n;globalThis.__syncTest = {
-  directSupabaseRequest, flushQueue, isQueueableRpc, isRestMutation, writesAreRelated,
+  directSupabaseRequest, flushQueue, retryMatchedClosure, isQueueableRpc, isRestMutation, writesAreRelated,
   listEntries, networkFirst, normalizeStoredEntry, putEntry, queuedResponse,
   recoverInterruptedEntries, refreshQueuedSessionItemAuth, refreshQueuedTableSessionAuth, serializeRequest,
   syncStatusSnapshot, verifyRestMutation, verifySettledTableSessionPatch
@@ -1672,6 +1672,50 @@ test('91 una ventana cerrada no devuelve a la cola una escritura ya confirmada',
     assert.equal(writes, 1);
     assert.equal((await api.listEntries())[0].status, 'confirmed');
   } finally { self.clients.matchAll = original; }
+});
+
+test('92 un cierre rechazado y una resolución antigua no bloquean la bandeja ni un abono de otra mesa', async () => {
+  const close = await api.serializeRequest(request('rpc/replay_table_session_change','POST',
+    {auth_token:'staff',p_session_id:'a',p_patch:{status:'closed',closed_at:'2026-12-24T17:00:00Z',total:500}}));
+  await api.putEntry({...close,status:'failed',lastError:'400 · P0001 · El consumo cambió. Actualiza la cuenta antes de cobrar.'});
+  const legacy = await api.serializeRequest(request('service_requests','PATCH',{status:'resolved'},'?table_id=eq.old'));
+  await api.putEntry(legacy);
+  const payment = await api.serializeRequest(request('rpc/record_session_payment','POST',
+    {payment_id:'p',p_session_id:'b',p_amount:200,p_method:'cash'}));
+  assert.equal(api.writesAreRelated(close, payment), false);
+  assert.equal(api.writesAreRelated(legacy, payment), false);
+  const snapshot = await api.syncStatusSnapshot();
+  assert.equal(snapshot.blockingRecords.find(row => row.requestResolution).entity,'service_requests');
+  assert.equal(snapshot.blockingRecords.find(row => row.rejectedClosure).rejectedClosure,close.payload.p_patch.closed_at);
+  const inbox = request('service_requests','GET',undefined,'?status=eq.pending');
+  await assert.rejects(api.networkFirst(inbox), /pending_local_writes/);
+  inbox.headers.set('x-app-token','staff');
+  remoteFetch = async () => Response.json([{id:'new',status:'pending'}]);
+  assert.equal((await (await api.networkFirst(inbox)).json())[0].id,'new');
+  let target;
+  remoteFetch = async input => {target = new URL(input.url); return Response.json([]);};
+  await api.flushQueue(true);
+  assert.equal(target.searchParams.get('created_at'),'lte.' + legacy.createdAt);
+  assert.equal(records.get(close.id).status,'failed');
+  let original;
+  remoteFetch = async input => {
+    original = await input.text();
+    return Response.json({ session: {id:'a',...close.payload.p_patch} });
+  };
+  await api.retryMatchedClosure({sessionId:'a',closedAt:'other',authToken:'staff'});
+  assert.equal(original,undefined);
+  await api.retryMatchedClosure({sessionId:'a',closedAt:close.payload.p_patch.closed_at,authToken:'staff'});
+  assert.equal(original,close.body);
+  assert.equal(records.get(close.id).status,'confirmed');
+});
+
+test('93 un HTTP 200 de otra cuenta no confirma un abono en cola', async () => {
+  const payment = await api.serializeRequest(request('rpc/record_session_payment','POST',
+    {payment_id:'p',p_session_id:'a',p_amount:200,p_method:'cash'}));
+  await api.putEntry(payment);
+  remoteFetch = async () => Response.json({payment:{id:'p',session_id:'other',amount:200,payment_method:'cash'}});
+  await api.flushQueue(true);
+  assert.equal(records.get(payment.id).status,'failed');
 });
 
 (async () => {

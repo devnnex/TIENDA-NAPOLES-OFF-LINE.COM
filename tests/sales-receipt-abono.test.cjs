@@ -32,7 +32,7 @@ for (const stored of [false, true]) test(`reimprimir una venta ${stored ? "local
 
 for(const method of ["cash","transfer","breb"])for(const duplicate of [false,true])test(`abono ${method}, duplicado=${duplicate}: apertura local una vez solo con efectivo`,async()=>{
   const calls=[],session={id:"account",session_payments:[]},button={disabled:false};
-  const state={authToken:"valid",sessions:[session],optimisticSessionStates:new Map(),sb:{rpc:async()=>({data:{payment:{id:"payment",amount:30,payment_method:method},duplicate}})}};
+  const state={authToken:"valid",sessions:[session],optimisticSessionStates:new Map(),sb:{rpc:async()=>({data:{payment:{id:"payment",session_id:"account",amount:30,payment_method:method},duplicate}})}};
   const form={dataset:{},session_id:{value:"account"},amount:{value:30},payment_method:{value:method},reference:{value:""},querySelector:()=>button};
   const context=vm.createContext({state,Date,uid:()=>"payment",currencyInputNumber:input=>Number(input.value),sessionBalance:()=>100,
     sessionPayments:row=>row.session_payments,OFFLINE_ADMIN_SNAPSHOT_KEY:"snapshot",persistOfflineAdminSnapshot(){},flushDurableWrites:async()=>{calls.push("durable");return true;},

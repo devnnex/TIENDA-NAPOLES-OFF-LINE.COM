@@ -136,3 +136,17 @@ if (offline) {
     assert.equal(await h.api.loadAdminData(), false); assert.equal(h.state.sessions[0].session_items.length, 1);
   });
 }
+
+test('una lectura iniciada antes del abono no revierte el pago confirmado', async () => {
+  const h = harness(), pending = gate();
+  h.state.sessions = [{ id: 'account', session_items: [], session_payments: [] }];
+  const previous = clone(h.state.sessions);
+  h.setRpc(() => pending.promise);
+  const reading = h.api.loadAdminData();
+  await new Promise(resolve => setImmediate(resolve));
+  h.state.sessions[0].session_payments.push({ id: 'p', amount: 2000 });
+  h.state.paymentRevision = 1;
+  pending.resolve({ data: { sessions: previous, requests: [] } });
+  await reading;
+  assert.equal(h.state.sessions[0].session_payments[0].amount, 2000);
+});

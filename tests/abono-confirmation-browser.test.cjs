@@ -5,14 +5,14 @@ test('confirmar un abono termina, actualiza la cuenta vigente y permite reintent
  const server=http.createServer((req,res)=>{res.setHeader('Content-Type','text/html; charset=utf-8');res.end(fs.readFileSync(path.join(root,'admin.html'),'utf8').replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,''));});
  await new Promise(done=>server.listen(0,'127.0.0.1',done));
  const browser=await chromium.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true});
- try{for(const mode of ['normal','refresh','retry','offline-pending']){
+ try{for(const mode of ['normal','refresh','retry','offline-pending','cold-start']){
   const page=await browser.newPage(),errors=[];page.on('pageerror',error=>errors.push(error.message));
   await page.goto('http://127.0.0.1:'+server.address().port);
   await page.addScriptTag({path:path.join(root,'sales-shift.js')});
   const source=fs.readFileSync(path.join(root,'app.js'),'utf8');
   await page.addScriptTag({content:source.replace('  return { init };','  return { init, state, openAbonoDialog, bindAccountFeatures, bindCurrencyInputs };').replace('document.addEventListener("DOMContentLoaded", App.init);','window.api=App;')});
   await page.evaluate(mode=>{
-   const s=api.state;Object.assign(s,{page:'admin',authToken:'token',currentUser:{id:'user',role:'boss'},activeAdminSection:'service',posFeatures:{abonos:true},business:{business_name:'Tienda Napoles'}});
+   const s=api.state;Object.assign(s,{page:'admin',authToken:'token',currentUser:{id:'user',role:'boss'},activeAdminSection:'service',posFeatures:mode==='cold-start'||mode==='offline-pending'?{}:{abonos:true},business:{business_name:'Tienda Napoles'}});
    s.tables=[{id:'table',table_number:1}];s.items=[{id:'product',name:'Agua',price:10000,is_available:true}];
    s.sessions=[{id:'session',table_id:'table',status:'open',session_items:[{id:'line',menu_item_id:'product',quantity:2,unit_price:10000,status:'served'}]}];
    window.calls=[];window.saved=new Map();s.sb={rpc:async(name,payload)=>{

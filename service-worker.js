@@ -1,4 +1,4 @@
-const OFFLINE_CACHE = "tienda-napoles-offline-shell-v102";
+const OFFLINE_CACHE = "tienda-napoles-offline-shell-v103";
 const REMOTE_CACHE = "tienda-napoles-offline-remote-v7";
 const OFFLINE_DB = "tienda-napoles-offline-sync-v1";
 const OFFLINE_STORE = "entries";
@@ -132,6 +132,13 @@ const syncIssues = async () => (await listEntries())
     error: String(entry.lastError || "").slice(0, 160)
   }));
 
+const isConsumptionConflict = entry => entry.entity === "rpc:replay_table_session_change"
+  && entry.status === "failed" && entry.payload?.p_patch?.status === "closed"
+  && /^400\b.*\bP0001\b.*El consumo cambi[oó]/i.test(entry.lastError || "");
+
+const isRequestResolution = entry => entry.entity === "service_requests" && entry.method === "PATCH"
+  && entry.payload?.status === "resolved" && Object.keys(entry.payload).length === 1;
+
 const syncStatusSnapshot = async () => {
   const entries = await listEntries();
   const blocking = entries.filter((entry) => ["pending", "syncing", "failed", "conflict"].includes(entry.status));
@@ -154,9 +161,15 @@ const syncStatusSnapshot = async () => {
     const payloads = Array.isArray(entry.payload) ? entry.payload : [entry.payload];
     const sessionIds = [...new Set(payloads.flatMap((payload) => [payload?.session_id, payload?.p_session_id])
       .filter(Boolean).map(String))];
+    if (entry.entity === "service_requests") {
+      const filter = new URL(entry.url).searchParams.get("session_id");
+      if (filter?.startsWith("eq.")) sessionIds.push(filter.slice(3));
+    }
     const patches = entry.entity === "rpc:replay_table_session_change" ? [entry.payload?.p_patch] : payloads;
     const changedFields = [...new Set(patches.flatMap((patch) => Object.keys(patch || {})))].filter((field) => !/token|secret|password|pin|key/i.test(field));
     return { entity: entry.entity || "", status: entry.status, method: entry.method, changedFields, recordIds: [...recordIds], sessionIds,
+      ...(isRequestResolution(entry) ? { requestResolution: true } : {}),
+      ...(isConsumptionConflict(entry) ? { rejectedClosure: entry.payload.p_patch.closed_at } : {}),
       sessionStatus: entry.entity === "table_sessions" ? entry.payload?.status || "" : entry.entity === "rpc:replay_table_session_change" ? entry.payload?.p_patch?.status || "" : "" };
   });
   return {
@@ -167,6 +180,7 @@ const syncStatusSnapshot = async () => {
       operationId: entry.operationId || entry.id,
       entity: entry.entity || "unknown",
       status: entry.status,
+      ...(isConsumptionConflict(entry) ? { consumptionConflict: entry.payload.p_session_id } : {}),
       error: String(entry.lastError || "").slice(0, 160)
     }))
   };
@@ -282,7 +296,7 @@ const refreshQueuedRequestAuth = async (authToken) => {
       body = JSON.stringify(payload);
     }
     await updateCurrentEntry(entry, { headers: [...updatedHeaders.entries()], body, payload,
-      status: "pending", nextAttemptAt: 0, lastError: "" });
+      ...(isConsumptionConflict(entry) ? {} : { status: "pending", nextAttemptAt: 0, lastError: "" }) });
   }
 };
 
@@ -1064,7 +1078,9 @@ const writeReferences = (stored) => {
   if (entry.entity === "menu_items") ids.forEach((id) => refs.add(`product:${id}`));
   if (entry.entity === "menu_categories") ids.forEach((id) => refs.add(`category:${id}`));
   if (entry.entity === "restaurant_tables") ids.forEach((id) => refs.add(`table:${id}`));
-  const financial = ["table_sessions", "session_items", "service_requests", "rpc:record_session_payment", "rpc:replay_table_session_change"].includes(entry.entity);
+  // Las resoluciones antiguas por mesa no dependen del dinero de otras cuentas.
+  const financial = !isRequestResolution(entry)
+    && ["table_sessions", "session_items", "service_requests", "rpc:record_session_payment", "rpc:replay_table_session_change"].includes(entry.entity);
   return { entity: entry.entity, ids, refs, financial,
     unknownSession: financial && ![...refs].some((ref) => ref.startsWith("session:")) };
 };
@@ -1091,6 +1107,12 @@ const confirmMutationResponse = async (entry, response) => {
         let confirmed = response.ok;
         if (confirmed && entry.entity === "rpc:replay_table_session_change" && entry.payload?.p_patch?.status === "closed") {
           confirmed = await confirmsQueuedClosure(entry, response);
+        }
+        if (confirmed && entry.entity === "rpc:record_session_payment") {
+          const payment = (await response.clone().json().catch(() => null))?.payment;
+          confirmed = Boolean(payment?.id && payment.id === entry.payload.payment_id
+            && payment.session_id === entry.payload.p_session_id && payment.payment_method === entry.payload.p_method
+            && Number(payment.amount) === Number(entry.payload.p_amount));
         }
         let reconciledSessionPatch = false;
         let reconciledAs = "";
@@ -1135,6 +1157,19 @@ const confirmMutationResponse = async (entry, response) => {
   return { confirmed, reconciledSessionPatch, reconciledAs };
 };
 
+// Solo se reenvía la operación original. La RPC vuelve a validar bajo bloqueo.
+const retryMatchedClosure = async ({ sessionId, closedAt, authToken }) => {
+  if (!networkAvailable || !sessionId || !closedAt || !authToken) return;
+  for (const entry of await listEntries()) {
+    if (!isConsumptionConflict(entry) || entry.payload.p_session_id !== sessionId
+      || entry.payload.p_patch.closed_at !== closedAt || entry.payload.auth_token !== authToken
+      || Number(entry.nextReconcileAt || 0) > Date.now()) continue;
+    if (await updateCurrentEntry(entry, { status: "pending", nextAttemptAt: 0, nextReconcileAt: Date.now() + 30000 })) {
+      await flushQueue(true);
+    }
+  }
+};
+
 const flushQueue = (force = false) => {
   if (!networkAvailable) return entryCounts();
   if (force) forceFlushRequested = true;
@@ -1167,7 +1202,13 @@ const flushQueue = (force = false) => {
       }
       syncLog("sending", { operationId: entry.operationId, destination: "supabase", entity: entry.entity, method: entry.method, attempts: entry.attempts });
       try {
-        const queuedRequest = new Request(entry.url, {
+        const target = new URL(entry.url);
+        // Antes de 1.0.61 se resolvía por mesa completa. Nunca aplicar esa
+        // operación a solicitudes posteriores a su registro local.
+        if (isRequestResolution(entry) && !entry.recordIds.length && entry.createdAt) {
+          target.searchParams.set("created_at", "lte." + entry.createdAt);
+        }
+        const queuedRequest = new Request(target.href, {
           method: entry.method,
           headers: entry.headers,
           body: ["GET", "HEAD"].includes(entry.method) ? undefined : entry.body
@@ -1185,7 +1226,9 @@ const flushQueue = (force = false) => {
           syncLog("success", { operationId: entry.operationId, destination: "supabase", entity: entry.entity, attempts: entry.attempts, durationMs: Math.round(performance.now() - startedAt) });
           continue;
         }
-        let message = response.ok && entry.entity === "rpc:replay_table_session_change"
+        let message = response.ok && entry.entity === "rpc:record_session_payment"
+          ? "El servidor no confirmó el abono de esta cuenta."
+          : response.ok && entry.entity === "rpc:replay_table_session_change"
           ? "El servidor no confirmó el identificador, la fecha o los importes del cierre."
           : `${response.status} ${response.statusText}`.trim();
         try {
@@ -1311,7 +1354,11 @@ const networkFirst = async (request) => {
     // que una lectura remota pise su estado optimista local.
     if (isSupabaseRequest(url) && url.pathname.includes("/rest/v1/") && !url.pathname.includes("/rpc/")) {
       const entity = url.pathname.split("/").pop();
-      if (await hasBlockingEntriesForEntity(entity)) throw new Error("pending_local_writes");
+      // La bandeja autenticada ya combina las aceptaciones locales por UUID.
+      // Una escritura pendiente no debe bloquear la llegada de otros avisos.
+      const inbox = entity === "service_requests" && request.headers.has("x-app-token")
+        && (url.searchParams.get("status") === "eq.pending" || url.searchParams.get("id")?.startsWith("in.("));
+      if (!inbox && await hasBlockingEntriesForEntity(entity)) throw new Error("pending_local_writes");
     }
     // Las respuestas remotas pueden incluir marca, inventario o datos privados.
     // La copia offline de esos datos vive en IndexedDB, no en CacheStorage.
@@ -1496,6 +1543,9 @@ self.addEventListener("message", (event) => {
         return counts;
       })
       .then((counts) => event.ports?.[0]?.postMessage({ ok: true, counts })));
+  }
+  if (event.data?.type === "RETRY_MATCHED_CLOSURE" && event.source?.id) {
+    event.waitUntil(retryMatchedClosure(event.data));
   }
   if (event.data?.type === "GET_OFFLINE_SYNC_STATUS") {
     event.waitUntil(syncStatusSnapshot()
